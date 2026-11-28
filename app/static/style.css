@@ -9263,3 +9263,15 @@ body.tut-locked {
   .lbd-table th.lbd-num, .lbd-table td.lbd-num { width: 44px; }
   .lbd-table th.lbd-pair, .lbd-table td.lbd-pair { width: 86px; }
 }
+
+/* Lone Bid: the end-of-game ranking */
+.lbd-over { max-width: 560px; margin: 0 auto; }
+.lbd-ranking { list-style: none; margin: 0; padding: 0; }
+.lbd-rank { display: flex; align-items: center; gap: 12px; padding: 11px 4px; border-bottom: 1px solid var(--border); }
+.lbd-rank:last-child { border-bottom: 0; }
+.lbd-rank.is-me { background: var(--brand-wash); padding-left: 10px; padding-right: 10px; }
+.lbd-rank-n { flex: none; width: 26px; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--muted); }
+.lbd-rank:first-child .lbd-rank-n { color: #e0b33a; }
+.lbd-rank-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.lbd-rank .lbd-badge { flex: none; margin-left: 0; }
+.lbd-over-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }

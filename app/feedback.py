@@ -729,8 +729,8 @@ def _lone_bid(p: Dict[str, Any]) -> Dict[str, Any]:
                       "You never had the lowest lone card. When everyone fights over 1s and 2s they "
                       "cancel, which is when a 3 or 4 quietly wins."})
     notes.append({"kind": "tip", "text":
-                  "Everyone can see what's left in every hand and which card each player has locked. "
-                  "Use it: a player with no low cards left can't undercut you."})
+                  "When you choose which card to play, check how many others showed each of your two "
+                  "numbers: the fewer who showed it, the less likely it is to be matched."})
     if outcome in ("runner_up", "eliminated"):
         notes.append({"kind": "tip", "text":
                       "Only the top scorer survives each checkpoint, so near one it pays to take a risk "

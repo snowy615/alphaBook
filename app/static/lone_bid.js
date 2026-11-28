@@ -355,16 +355,14 @@
 
     function finished() {
       const rows = (state.results || []).map((r, i) => `
-        <tr class="${r.user_id === state.me ? "is-me" : ""}">
-          <td>${i + 1}</td><td>${esc(r.username)}${r.user_id === state.me ? ' <span class="lbd-you">you</span>' : ""}</td>
-          <td><span class="lbd-badge ${(STATUS[r.status] || [""])[0]}">${esc(r.label)}${r.status === "survived" ? ` · round ${r.out_round}` : ""}</span></td>
-          <td class="lbd-num">${r.rounds_won}</td><td class="lbd-num">${r.points_total}</td></tr>`).join("");
-      return `<div class="card msp-panel"><div class="head"><h3>Game over</h3></div>
-        <div class="msp-panel-body"><div class="lbd-scroll"><table class="msp-table lbd-final">
-          <thead><tr><th></th><th>Player</th><th>Outcome</th><th class="lbd-num">Rounds won (tokens)</th><th class="lbd-num">Points scored</th></tr></thead>
-          <tbody>${rows}</tbody></table></div>
-          <div id="fbkBox" style="margin-top:14px;"></div>
-          <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;">
+        <li class="lbd-rank${r.user_id === state.me ? " is-me" : ""}">
+          <span class="lbd-rank-n">${i + 1}</span>
+          <span class="lbd-rank-name">${esc(r.username)}${r.user_id === state.me ? ' <span class="lbd-you">you</span>' : ""}</span>
+          <span class="lbd-badge ${(STATUS[r.status] || [""])[0]}">${esc(r.label)}${r.status === "survived" ? ` · round ${r.out_round}` : ""}</span>
+        </li>`).join("");
+      return `<div class="card msp-panel lbd-over"><div class="head"><h3>Game over</h3></div>
+        <div class="msp-panel-body"><ol class="lbd-ranking">${rows}</ol>
+          <div class="lbd-over-actions">
             <button class="btn primary" id="againBtn" type="button">Play again</button>
             <a class="btn ghost" href="/leaderboard">Leaderboard</a></div></div></div>`;
     }
@@ -403,7 +401,7 @@
       }
       if (mode === "lobby") { put("lbdWhole", lobby()); return; }
       if (mode === "finished") {
-        put("lbdWhole", finished(), () => { if (window.AB && AB.feedback) AB.feedback.render("#fbkBox", state.feedback); });
+        put("lbdWhole", finished());
         return;
       }
       put("lbdHead", header());
