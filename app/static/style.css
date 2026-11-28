@@ -9247,3 +9247,19 @@ body.tut-locked {
   .lbd-steps li { font-size: 9.5px; padding: 2px 5px; letter-spacing: .02em; white-space: nowrap; }
 }
 .lbd-place { opacity: .85; }
+
+/* Lone Bid: aligned columns, your own cards, explanations */
+.lbd-table { width: 100%; }
+.lbd-table th.lbd-num, .lbd-table td.lbd-num { text-align: center; width: 92px; }
+.lbd-table th.lbd-pair, .lbd-table td.lbd-pair { width: 150px; }
+.lbd-mycards { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; margin-top: -4px;
+  padding: 8px 2px 0; }
+.lbd-mycards .lbd-mini { width: 18px; font-size: 12px; }
+.lbd-mycards-note { font-size: 12px; }
+.lbd-explain { font-size: 12.5px; color: var(--muted); margin: 10px 12px 0; line-height: 1.5; }
+.lbd-explain strong { color: var(--text); }
+.lbd-plan { margin: 6px 0 0; font-size: 13px; }
+@media (max-width: 600px) {
+  .lbd-table th.lbd-num, .lbd-table td.lbd-num { width: 44px; }
+  .lbd-table th.lbd-pair, .lbd-table td.lbd-pair { width: 86px; }
+}

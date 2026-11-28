@@ -30,9 +30,9 @@
   <div class="container">
     <div class="msp-hero">
       <h2>Lone Bid</h2>
-      <p>Seven players, cards 1 to 8, eighteen rounds. Each round the lowest number that
-        nobody else played wins. Show two cards, see everyone else's, then play one. Only the
-        top scorer survives each checkpoint, and three are left for the final.</p>
+      <p>Cards 1 to 8. Each round the lowest number that nobody else played wins. Show two
+        cards, see everyone else's, then play one. Only the top scorer survives each
+        checkpoint, and the last three play a final.</p>
     </div>
 
     <div id="msg" class="msp-msg hidden"></div>
@@ -41,8 +41,12 @@
       <div class="card msp-panel">
         <div class="head"><h3>Open a table</h3><span class="msp-muted">you host it</span></div>
         <div class="msp-panel-body">
-          <p class="msp-muted" style="margin-top:0;">{{ seats }} seats. Share the code with friends;
-            house bots take any seat left empty, so you can also play on your own.</p>
+          <p class="msp-muted" style="margin-top:0;">Share the code with friends; house bots take any
+            seat left empty, so you can also play on your own.</p>
+          <label class="msp-label" for="seats">Seats</label>
+          <select id="seats" class="msp-input" style="margin-bottom:10px;">
+            {% for p in plans %}<option value="{{ p.seats }}"{% if p.seats == default_seats %} selected{% endif %}>{{ p.seats }} seats · {{ p.rounds }} rounds</option>{% endfor %}
+          </select>
           <button class="btn primary" id="createBtn">Create table</button>
         </div>
       </div>
@@ -79,29 +83,35 @@
         </div>
 
         <h4>The catch</h4>
-        <p>The card you play is gone for the rest of the set. The card you showed but kept is
-          <strong>locked</strong>: you can't reveal it in the next round. Everyone can see what's
-          left in every hand.</p>
+        <p>The card you play is gone until hands reset. The card you showed but kept is
+          <strong>locked</strong>: you can't reveal it in the next round.</p>
 
-        <h4>Checkpoints and resets</h4>
+        <h4>Points and tokens</h4>
+        <p><strong>Points</strong> are the card values you've won with since the last checkpoint; they
+          decide who survives, then go back to zero. <strong>Tokens</strong> count the rounds you've won,
+          are kept all game, and only matter to break a tie on points.</p>
+
+        <h4>Checkpoints, resets and the final</h4>
+        <p>Every 3 rounds the top scorer survives and leaves the table, until three players are left.
+          Everyone else goes back to zero points but keeps their tokens. The last three play a
+          6-round final with a fresh hand: the top scorer wins the prize, second survives, and third
+          is eliminated. Hands also come back in full every 6 rounds before the final.</p>
         <table class="msp-table">
+          <thead><tr><th>Seats</th><th>Rounds</th><th>Checkpoints after round</th><th>Final</th></tr></thead>
           <tbody>
-            <tr><td><strong>After rounds 3, 6, 9 and 12</strong></td>
-              <td>The top scorer survives and leaves the table. Everyone else goes back to zero points
-                but keeps their tokens. A tie on points goes to whoever has more tokens.</td></tr>
-            <tr><td><strong>After rounds 6 and 12</strong></td>
-              <td>Everyone gets their full hand of 1 to 8 back.</td></tr>
-            <tr><td><strong>Rounds 13–{{ rounds }}: the final</strong></td>
-              <td>Three players are left. At the end, the top scorer wins the prize, second
-                survives, and third is eliminated.</td></tr>
+            {% for p in plans %}<tr><td><strong>{{ p.seats }}</strong>{% if p.seats == default_seats %} (default){% endif %}</td>
+              <td>{{ p.rounds }}</td><td>{{ p.checkpoints | join(", ") if p.checkpoints else "none" }}</td>
+              <td>rounds {{ p.final_from }}–{{ p.rounds }}</td></tr>{% endfor %}
           </tbody>
         </table>
+        <p class="msp-muted">Smaller tables give high cards a real chance: with seven players the low
+          numbers rarely all cancel, so a 7 or 8 almost never wins.</p>
 
         <h4>House readings</h4>
         <p class="msp-muted">A tie on points and tokens is settled by a random draw. Locked cards
           are cleared when hands reset. If you don't choose before the clock runs out, you get a
           random legal choice. Once every person at the table has survived, the bots play the
-          remaining rounds out straight away.</p>
+          remaining rounds out straight away. You only see your own remaining cards.</p>
 
         <h4>The leaderboard</h4>
         <p class="msp-muted">Winning the prize counts 3, surviving 2, being eliminated 0. Your
@@ -110,7 +120,7 @@
     </div>
   </div>
 
-  <script src="/static/lone_bid.js?v=4"></script>
+  <script src="/static/lone_bid.js?v=5"></script>
 </body>
 
 </html>

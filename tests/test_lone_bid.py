@@ -187,7 +187,7 @@ class TestFullGame:
         rng = random.Random(5)
         g = {"players": [lb.new_player("h", "Hana")], "status": "lobby"}
         lb.start(g, "good", rng)
-        assert len(lb.players(g)) == lb.SEATS and sum(p["is_bot"] for p in lb.players(g)) == 6
+        assert len(lb.players(g)) == 7 and sum(p["is_bot"] for p in lb.players(g)) == 6
         now = lb._now()
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
@@ -196,7 +196,7 @@ class TestFullGame:
         assert statuses.count("survived") == 4 and statuses.count("winner") == 1
         assert statuses.count("runner_up") == 1 and statuses.count("eliminated") == 1
         assert sorted(p["out_round"] for p in lb.players(g) if p["status"] == "survived") == [3, 6, 9, 12]
-        assert len(g["history"]) == lb.ROUNDS
+        assert len(g["history"]) == 18
         table = lb.final_table(g)
         assert table[0]["status"] == "winner" and table[-1]["status"] == "eliminated"
         view = lb.state_view(g, "g", FakeUser("h"))
@@ -231,7 +231,7 @@ class TestFixes:
                 lb.submit_play(g, "h", g["reveals"]["h"][0])
             lb.advance(g, now, rng)
         assert lb.player(g, "h")["status"] == "survived"
-        assert g["status"] == "finished" and len(g["history"]) == lb.ROUNDS - 2   # rounds 3..18, no waiting
+        assert g["status"] == "finished" and len(g["history"]) == 18 - 2   # rounds 3..18, no waiting
 
     def test_how_a_place_was_settled(self):
         a = {"score": 5, "tokens": 1}
@@ -247,6 +247,45 @@ class TestFixes:
         assert g["status"] == "finished"
         assert set(g["last"]["final_decided"]) == {"prize", "elimination"}
         assert [h.get("survivor") is not None for h in g["history"]].count(True) == 4
+
+
+class TestTableSize:
+    def test_the_plan_for_each_table_size(self):
+        assert lb.plan_for(7) == {"seats": 7, "rounds": 18, "checkpoints": [3, 6, 9, 12], "resets": [6, 12],
+                                  "final_from": 13}                         # the original game
+        assert lb.plan_for(4) == {"seats": 4, "rounds": 9, "checkpoints": [3], "resets": [3], "final_from": 4}
+        assert lb.plan_for(3)["checkpoints"] == [] and lb.plan_for(3)["rounds"] == 6
+        assert lb.plan_for(6)["resets"] == [6, 9]                            # the final always starts fresh
+
+    def test_a_four_seat_game(self):
+        rng = random.Random(2)
+        g = {"players": [lb.new_player("h", "Hana")], "status": "lobby", "seats": 4}
+        lb.start(g, "good", rng)
+        assert len(lb.players(g)) == 4
+        now = lb._now()
+        while g["status"] == "playing":
+            now += dt.timedelta(seconds=60)
+            lb.advance(g, now, rng)
+        statuses = sorted(p["status"] for p in lb.players(g))
+        assert statuses == ["eliminated", "runner_up", "survived", "winner"]
+        assert next(p for p in lb.players(g) if p["status"] == "survived")["out_round"] == 3
+
+    def test_hands_reset_before_a_four_seat_final(self):
+        g = {"players": [lb.new_player(f"u{i}", f"p{i}") for i in range(4)], "status": "lobby", "seats": 4}
+        lb.start(g, "normal", random.Random(0))
+        g["round"] = 3
+        run_round(g, {uid: [6, 7] for uid in ids(g)}, {uid: 6 for uid in ids(g)})
+        assert all(p["hand"] == list(lb.CARDS) and p["locked"] is None for p in lb.active(g))
+        assert len(lb.active(g)) == 3
+
+    def test_old_tables_without_a_size_play_as_seven(self):
+        assert lb.plan({})["seats"] == 7
+
+    def test_opponents_cards_are_never_sent(self):
+        g = make_game()
+        seen = lb.state_view(g, "g", FakeUser("u1"))
+        for p in seen["players"]:
+            assert ("hand" in p) == p["is_me"] and ("locked" in p) == p["is_me"]
 
 
 class TestFeedback:

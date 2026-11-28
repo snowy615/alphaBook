@@ -2,7 +2,7 @@
 Lone Bid — the lowest number nobody else played wins.
 =====================================================
 
-Seven seats, eighteen rounds, cards numbered 1 to 8.
+Three to seven seats (four by default), cards numbered 1 to 8.
 
 Each round:
 
@@ -15,11 +15,13 @@ Each round:
    you played is gone for the rest of the set; the one you showed but kept is
    locked for the next round.
 
-Hands come back in full after rounds 6 and 12 (three sets of six rounds). At
-the end of rounds 3, 6, 9 and 12 the top scorer survives and leaves the table,
-and everyone left drops back to zero points but keeps their tokens. Ties on
-points go to whoever has more tokens. That leaves three for rounds 13–18: the
-top scorer wins the prize, second survives, third is eliminated.
+Every 3 rounds the top scorer survives and leaves the table, and everyone left
+drops back to zero points but keeps their tokens (ties on points go to whoever
+has more tokens), until three are left. They play a 6-round final on a fresh
+hand: the top scorer wins the prize, second survives, third is eliminated.
+Hands also come back in full every 6 rounds before the final. Seven seats is
+the full version: checkpoints after 3, 6, 9 and 12, 18 rounds (see plan_for).
+Only your own remaining cards are sent to you.
 
 House readings, where the rules leave room (shown on the rules page):
 
@@ -28,8 +30,8 @@ House readings, where the rules leave room (shown on the rules page):
 * Anyone who hasn't chosen when the clock runs out gets a random legal choice.
 
 Every round's choices are secret until the phase closes, so the server holds
-them and the state endpoint shows only your own; what is left in each hand is
-public, because every card played is shown to the table anyway.
+them and the state endpoint shows only your own, as it does what's left in
+your hand.
 
 The clock is resolved on read, as in the other timed modes here: whichever
 request arrives after a deadline moves the game on, so nothing depends on a
@@ -69,12 +71,32 @@ COLLECTION = "lone_bid_games"
 MODE = "lone_bid"
 
 # ── Rules ────────────────────────────────────────────────────────────────────
-SEATS = 7
+# The table size sets the length. Every 3 rounds the top scorer survives and
+# leaves, until three are left; those three play a 6-round final on a fresh
+# hand. Hands also come back every 6 rounds before that, so nobody runs out.
+# Seven seats is the full version: checkpoints after 3, 6, 9 and 12, resets
+# after 6 and 12, 18 rounds. Four seats (the default): one checkpoint, 9 rounds.
 CARDS = tuple(range(1, 9))
-ROUNDS = 18
-SET_LENGTH = 6
-CHECKPOINTS = (3, 6, 9, 12)            # top scorer survives and leaves
-RESETS = (6, 12)                       # full hands back after these rounds
+DEFAULT_SEATS = 4
+MIN_SEATS, MAX_SEATS = 3, 7
+STAGE_ROUNDS = 3                       # rounds between checkpoints
+FINAL_ROUNDS = 6
+FINALISTS = 3
+OLD_TABLE_SEATS = 7                    # tables made before seats were a choice
+
+
+def plan_for(seats: int) -> Dict[str, Any]:
+    """Rounds, checkpoints and hand resets for a table of ``seats``."""
+    seats = max(MIN_SEATS, min(MAX_SEATS, int(seats)))
+    before_final = STAGE_ROUNDS * (seats - FINALISTS)
+    checkpoints = list(range(STAGE_ROUNDS, before_final + 1, STAGE_ROUNDS))
+    resets = sorted(set(range(6, before_final, 6)) | ({before_final} if before_final else set()))
+    return {"seats": seats, "rounds": before_final + FINAL_ROUNDS, "checkpoints": checkpoints,
+            "resets": resets, "final_from": before_final + 1}
+
+
+def plan(game: dict) -> Dict[str, Any]:
+    return plan_for(game.get("seats") or OLD_TABLE_SEATS)
 
 REVEAL_SECONDS = 40
 PLAY_SECONDS = 25
@@ -108,12 +130,8 @@ def _parse(ts: Any) -> Optional[dt.datetime]:
     return ts if ts.tzinfo else ts.replace(tzinfo=dt.timezone.utc)
 
 
-def set_of(round_no: int) -> int:
-    return (max(1, round_no) - 1) // SET_LENGTH + 1
-
-
-def next_checkpoint(round_no: int) -> Optional[int]:
-    return next((c for c in CHECKPOINTS if c >= round_no), None)
+def next_checkpoint(game: dict, round_no: int) -> Optional[int]:
+    return next((c for c in plan(game)["checkpoints"] if c >= round_no), None)
 
 
 # ── Players ──────────────────────────────────────────────────────────────────
@@ -150,7 +168,7 @@ def fill_bots(game: dict, level: str) -> None:
     taken = {p["username"] for p in players(game)}
     names = [n for n in BOT_NAMES if n not in taken]
     i = 0
-    while len(players(game)) < SEATS:
+    while len(players(game)) < plan(game)["seats"]:
         name = names[i] if i < len(names) else f"Bot {i + 1}"
         game["players"].append(new_player(f"bot:{i}", f"{name} · {level}", bot_skill=level))
         i += 1
@@ -336,7 +354,7 @@ def start(game: dict, bot_level: str, rng: Optional[random.Random] = None) -> No
     game["started_at"] = _now().isoformat()
     game["history"] = []
     game["last"] = None
-    _log(game, f"Seven at the table. Round 1 of {ROUNDS}: reveal two cards.")
+    _log(game, f"{len(players(game))} at the table. Round 1 of {plan(game)['rounds']}: reveal two cards.")
     _open(game, "reveal", REVEAL_SECONDS, rng)
 
 
@@ -401,6 +419,7 @@ def _humans_left(game: dict) -> bool:
 
 def resolve_round(game: dict, rng: random.Random) -> None:
     rnd = int(game["round"])
+    rules = plan(game)
     reveals, plays = game.get("reveals") or {}, game.get("plays") or {}
     table = active(game)
     played = [plays[p["user_id"]] for p in table]
@@ -431,11 +450,11 @@ def resolve_round(game: dict, rng: random.Random) -> None:
     last: Dict[str, Any] = {"round": rnd, "plays": dict(plays), "reveals": {k: list(v) for k, v in reveals.items()},
                             "winner": winner["user_id"] if winner else None, "value": win,
                             "cancelled": sorted(c for c, n in counts.items() if n > 1),
-                            "checkpoint": None, "reset": rnd in RESETS, "final": None}
+                            "checkpoint": None, "reset": rnd in rules["resets"], "final": None}
     game.setdefault("history", []).append({"round": rnd, "winner": last["winner"], "value": win,
                                            "plays": dict(plays)})
 
-    if rnd in CHECKPOINTS:
+    if rnd in rules["checkpoints"]:
         order, drawn = _standings(table, rng)
         top = order[0]
         top["status"], top["out_round"] = "survived", rnd
@@ -450,12 +469,12 @@ def resolve_round(game: dict, rng: random.Random) -> None:
         for p in active(game):
             p["score"] = 0
 
-    if rnd in RESETS:
+    if rnd in rules["resets"]:
         for p in active(game):
             p["hand"], p["locked"] = list(CARDS), None
         _log(game, "Hands reset: everyone has 1 to 8 again.")
 
-    if rnd == ROUNDS:
+    if rnd == rules["rounds"]:
         order, drawn = _standings(active(game), rng)
         for i, p in enumerate(order):
             p["out_round"] = rnd
@@ -487,7 +506,7 @@ def advance(game: dict, now: Optional[dt.datetime] = None, rng: Optional[random.
     changed = _step(game, now, rng)
     if game.get("status") == "playing" and not _humans_left(game):
         _log(game, "Only bots are left at the table, so the remaining rounds were played out at once.")
-        for _ in range(ROUNDS * 4):
+        for _ in range(plan(game)["rounds"] * 4):
             if game.get("status") != "playing":
                 break
             _step(game, max(now, _parse(game.get("deadline")) or now) + dt.timedelta(seconds=1), rng)
@@ -515,7 +534,7 @@ def _step(game: dict, now: dt.datetime, rng: random.Random) -> bool:
             game["phase"] = "result"
             game["deadline"] = (now + dt.timedelta(seconds=CHECKPOINT_SECONDS if big else RESULT_SECONDS)).isoformat()
         elif phase == "result" and _deadline_passed(game, now):
-            if int(game["round"]) >= ROUNDS:
+            if int(game["round"]) >= plan(game)["rounds"]:
                 game["status"] = "finished"
                 game["phase"] = "done"
                 game["finished_at"] = now.isoformat()
@@ -551,8 +570,9 @@ def _public_player(game: dict, p: dict, viewer: str) -> Dict[str, Any]:
     uid = p["user_id"]
     row = {"user_id": uid, "username": p["username"], "is_bot": bool(p.get("is_bot")),
            "is_me": uid == viewer, "score": int(p.get("score", 0)), "tokens": int(p.get("tokens", 0)),
-           "status": p.get("status"), "out_round": p.get("out_round"),
-           "hand": sorted(p.get("hand") or []), "locked": p.get("locked")}
+           "status": p.get("status"), "out_round": p.get("out_round")}
+    if uid == viewer:          # what's left in a hand is yours alone to see
+        row["hand"], row["locked"] = sorted(p.get("hand") or []), p.get("locked")
     if p.get("status") == "active" and phase in ("reveal", "play"):
         row["ready"] = uid in (game.get("reveals" if phase == "reveal" else "plays") or {})
     # Pairs are secret until the reveal closes; plays until the round resolves.
@@ -569,17 +589,19 @@ def _public_player(game: dict, p: dict, viewer: str) -> Dict[str, Any]:
 
 def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
     uid = str(user.id)
+    rules = plan(game)
     me = player(game, uid)
     rnd = int(game.get("round") or 0)
     out: Dict[str, Any] = {
         "game_id": game_id, "status": game.get("status"), "join_code": game.get("join_code", ""),
         "is_host": game.get("created_by") == uid or user.is_admin, "joined": me is not None,
-        "me": uid, "seats": SEATS, "round": rnd, "rounds": ROUNDS, "set": set_of(rnd),
+        "me": uid, "seats": rules["seats"], "round": rnd, "rounds": rules["rounds"],
+        "min_seats": MIN_SEATS, "max_seats": MAX_SEATS, "final_from": rules["final_from"],
         "phase": game.get("phase"), "seconds_left": _seconds_left(game), "phase_total": _phase_total(game),
-        "is_checkpoint_round": rnd in CHECKPOINTS, "is_reset_round": rnd in RESETS,
-        "checkpoints": list(CHECKPOINTS), "resets": list(RESETS),
-        "next_checkpoint": next_checkpoint(rnd) if rnd else CHECKPOINTS[0],
-        "final_stage": rnd > CHECKPOINTS[-1],
+        "is_checkpoint_round": rnd in rules["checkpoints"], "is_reset_round": rnd in rules["resets"],
+        "checkpoints": rules["checkpoints"], "resets": rules["resets"],
+        "next_checkpoint": next_checkpoint(game, max(rnd, 1)),
+        "final_stage": rnd >= rules["final_from"],
         "bot_level": game.get("bot_level"), "bot_levels": list(BOT_LEVELS),
         "players": [_public_player(game, p, uid) for p in players(game)],
         "history": [{"round": h["round"], "value": h.get("value"),
@@ -656,7 +678,8 @@ async def _record_results(game: dict, game_id: str) -> None:
         stats = {"outcome": p.get("status"), "out_round": p.get("out_round"), "tokens": int(p.get("tokens", 0)),
                  "rounds_won": int(p.get("rounds_won", 0)), "rounds_played": int(p.get("rounds_played", 0)),
                  "points_total": int(p.get("points_total", 0)), "cancelled": int(p.get("cancelled", 0)),
-                 "best_win": int(p.get("best_win", 0)), "bot_level": game.get("bot_level")}
+                 "best_win": int(p.get("best_win", 0)), "bot_level": game.get("bot_level"),
+                 "seats": plan(game)["seats"]}
         coaching[p["user_id"]] = fb.analyse(MODE, stats)
         await scores.record_result(MODE, p["user_id"], p["username"], OUTCOME_VALUE.get(p.get("status"), 0),
                                    game_id=game_id, detail=stats, feedback=coaching[p["user_id"]])
@@ -667,7 +690,7 @@ async def _record_results(game: dict, game_id: str) -> None:
         if p.get("is_bot"):
             row["bot_skill"] = p.get("bot_skill") or "normal"
         rows.append(row)
-    await scores.rate_game(MODE, game_id, rows, context=f"bots-{game.get('bot_level') or 'none'}")
+    await scores.rate_game(MODE, game_id, rows, context=f"seats-{plan(game)['seats']}-bots-{game.get('bot_level') or 'none'}")
     game["feedback"] = coaching
 
 
@@ -683,6 +706,10 @@ async def _settle(ref, game: dict, game_id: str, changed: bool) -> None:
 
 class JoinRequest(BaseModel):
     join_code: str
+
+
+class SeatsRequest(BaseModel):
+    seats: int = DEFAULT_SEATS
 
 
 class StartRequest(BaseModel):
@@ -702,7 +729,9 @@ class PlayRequest(BaseModel):
 @router.get("", include_in_schema=False)
 async def rules_page(request: Request):
     return templates.TemplateResponse("lone_bid_rules.html", {
-        "request": request, "app_name": "AlphaBook", "seats": SEATS, "rounds": ROUNDS,
+        "request": request, "app_name": "AlphaBook", "default_seats": DEFAULT_SEATS,
+        "min_seats": MIN_SEATS, "max_seats": MAX_SEATS,
+        "plans": [plan_for(n) for n in range(MIN_SEATS, MAX_SEATS + 1)],
         "reveal_seconds": REVEAL_SECONDS, "play_seconds": PLAY_SECONDS,
     })
 
@@ -717,10 +746,17 @@ async def game_page(game_id: str, request: Request):
 
 # ── Lobby ────────────────────────────────────────────────────────────────────
 
+def _checked_seats(n: int) -> int:
+    if not MIN_SEATS <= int(n) <= MAX_SEATS:
+        raise HTTPException(400, f"Pick between {MIN_SEATS} and {MAX_SEATS} seats")
+    return int(n)
+
+
 @router.post("/create")
-async def create_game(user: User = Depends(current_user)):
+async def create_game(req: Optional[SeatsRequest] = None, user: User = Depends(current_user)):
     game_id = str(uuid.uuid4())
     game = {
+        "seats": _checked_seats((req or SeatsRequest()).seats),
         "join_code": generate_join_code(), "status": "lobby", "phase": None, "round": 0,
         "players": [new_player(str(user.id), user.username)],
         "reveals": {}, "plays": {}, "history": [], "last": None, "log": [],
@@ -746,11 +782,28 @@ async def join_game(req: JoinRequest, user: User = Depends(current_user)):
             return {"ok": True, "game_id": doc.id}
         if game.get("status") != "lobby":
             raise HTTPException(400, "That table has already started")
-        if len(players(game)) >= SEATS:
-            raise HTTPException(400, f"That table is full ({SEATS} seats)")
+        if len(players(game)) >= plan(game)["seats"]:
+            raise HTTPException(400, f"That table is full ({plan(game)['seats']} seats)")
         game["players"].append(new_player(uid, user.username))
         await ref.set(game)
     return {"ok": True, "game_id": doc.id}
+
+
+@router.post("/game/{game_id}/seats")
+async def set_seats(game_id: str, req: SeatsRequest, user: User = Depends(current_user)):
+    """The host changes the table size before the start."""
+    seats = _checked_seats(req.seats)
+    async with _lock(game_id):
+        ref, game = await _load(game_id)
+        if game.get("created_by") != str(user.id) and not user.is_admin:
+            raise HTTPException(403, "Only the host can change the table")
+        if game.get("status") != "lobby":
+            raise HTTPException(400, "The game has started")
+        if seats < len(players(game)):
+            raise HTTPException(400, f"{len(players(game))} people are already seated")
+        game["seats"] = seats
+        await ref.set(game)
+    return {"ok": True, "seats": seats}
 
 
 @router.post("/game/{game_id}/leave")

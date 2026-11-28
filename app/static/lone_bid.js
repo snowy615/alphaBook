@@ -60,7 +60,7 @@
     $("#createBtn")?.addEventListener("click", async (e) => {
       e.target.disabled = true;
       try {
-        const res = await api("/lone-bid/create", {});
+        const res = await api("/lone-bid/create", { seats: Number($("#seats")?.value || 4) });
         window.location.href = `/lone-bid/game/${res.game_id}`;
       } catch (err) {
         flash(err.status === 401 ? "Please log in first." : err.message, true);
@@ -158,14 +158,12 @@
         return cls ? `<span class="lbd-badge lbd-place ${cls}">${text}</span>` : "";
       };
       return rows.map((p) => {
-        const strip = p.status === "active" ? handStrip(p) : '<span class="msp-muted">left the table</span>';
         return `
         <tr class="${p.is_me ? "is-me" : ""}${p.status !== "active" ? " is-off" : ""}${state.result && state.result.winner_id === p.user_id ? " is-winner" : ""}">
-          <td class="lbd-name">${name(p)} ${badge(p)} ${place(p)}<div class="lbd-hand-inline">${strip}</div></td>
+          <td class="lbd-name">${name(p)} ${badge(p)} ${place(p)}</td>
           <td class="lbd-num">${p.status === "active" ? p.score : "—"}</td>
           <td class="lbd-num">${p.tokens}</td>
           <td class="lbd-pair">${pairCell(p)}</td>
-          <td class="lbd-hand-col">${strip}</td>
         </tr>`;
       }).join("");
     }
@@ -176,15 +174,15 @@
       const pct = Math.max(0, Math.min(100, (left / total) * 100));
       const urgent = state.phase !== "result" && left <= 10;
       let cp;
-      if (state.final_stage) cp = `The final: after round ${state.rounds} the top scorer wins the prize and last place is eliminated.`;
+      if (state.final_stage) cp = `The final (rounds ${state.final_from}–${state.rounds}): the top scorer wins the prize and last place is eliminated.`;
       else if (state.is_checkpoint_round) cp = "Checkpoint round: after this round the top scorer survives and leaves.";
-      else cp = `Next checkpoint after round ${state.next_checkpoint}: the top scorer then survives.`;
+      else cp = `Next checkpoint after round ${state.next_checkpoint}: the top scorer then survives and leaves.`;
       const live = state.players.filter((p) => p.status === "active");
       const top = live.slice().sort((a, b) => b.score - a.score || b.tokens - a.tokens)[0];
       const leader = top && top.score > 0 ? ` Leading: <strong>${esc(top.username)}</strong> on ${top.score}.` : "";
       return `<div class="lbd-head card">
         <div class="lbd-head-main">
-          <div class="lbd-round">Round ${state.round} <span>of ${state.rounds} · set ${state.set} of 3</span></div>
+          <div class="lbd-round">Round ${state.round} <span>of ${state.rounds} · ${state.seats} seats</span></div>
           <div class="lbd-cp${state.is_checkpoint_round || state.final_stage ? " is-hot" : ""}">${cp}${leader}</div>
           <ol class="lbd-steps">${steps.map(([k, label], i) =>
             `<li class="${state.phase === k ? "is-on" : ""}">${i + 1} · ${label}</li>`).join("")}</ol>
@@ -245,7 +243,18 @@
       return counts;
     }
 
+    function myCards() {
+      const me = state.players.find((p) => p.is_me);
+      if (!me || me.status !== "active" || !me.hand) return "";
+      return `<div class="lbd-mycards"><span class="msp-muted">Your cards</span> ${handStrip(me)}
+        <span class="msp-muted lbd-mycards-note">Only you can see these.</span></div>`;
+    }
+
     function actionPanel() {
+      return actionCore() + (state.phase === "reveal" ? "" : myCards());
+    }
+
+    function actionCore() {
       const my = state.my;
       if (!my) return '<div class="lbd-action msp-muted">You\'re watching this table.</div>';
       if (state.phase === "result") return "";
@@ -317,7 +326,13 @@
         <div class="card msp-panel"><div class="head"><h3>${state.is_host ? "Start" : "Waiting for the host"}</h3></div>
           <div class="msp-panel-body">
           ${state.is_host ? `
-            <label class="msp-label" for="botLevel">Bots for the empty seats</label>
+            <label class="msp-label" for="seatCount">Seats</label>
+            <select id="seatCount" class="msp-input">${Array.from({ length: state.max_seats - state.min_seats + 1 }, (_, i) => state.min_seats + i)
+              .map((n) => `<option value="${n}"${n === state.seats ? " selected" : ""}${n < state.players.length ? " disabled" : ""}>${n} seats</option>`).join("")}</select>
+            <p class="msp-muted lbd-plan">${state.rounds} rounds. ${state.checkpoints.length
+              ? `${state.checkpoints.length > 1 ? `Checkpoints after rounds ${state.checkpoints.join(", ")}` : `A checkpoint after round ${state.checkpoints[0]}`}, then a 6-round final for the last three.`
+              : "Just the 6-round final: three players from the start."}</p>
+            <label class="msp-label" for="botLevel" style="margin-top:10px;">Bots for the empty seats</label>
             <select id="botLevel" class="msp-input">${state.bot_levels.map((l) => `<option value="${l}"${l === botLevel ? " selected" : ""}>${l}: ${LEVEL_HINT[l]}</option>`).join("")}</select>
             <button class="btn primary" id="startBtn" style="margin-top:10px;">${empty ? `Start with ${empty} bot${empty === 1 ? "" : "s"}` : "Start"}</button>
             <p class="msp-muted">Share the code first if you want friends at the table. Once it starts, nobody else can join.</p>`
@@ -333,7 +348,8 @@
         <li>Pick two cards to show. Everyone's pairs appear at once.</li>
         <li>Play one of your two. The other can't be shown next round.</li>
         <li>Numbers played twice or more cancel. The <strong>lowest number left</strong> wins its value in points, plus a token.</li>
-        <li>Top scorer after rounds 3, 6, 9 and 12 survives. Points reset, tokens stay and break ties.</li>
+        <li>Every 3 rounds the top scorer survives and leaves, until three are left for a 6-round final.
+          Points then reset; tokens stay and break ties.</li>
       </ol></div>`;
     }
 
@@ -393,15 +409,19 @@
       put("lbdHead", header());
       put("lbdMain", `${resultPanel()}${previousLine()}${actionPanel()}
         <div class="card lbd-scroll"><table class="msp-table lbd-table">
-          <thead><tr><th>Player</th><th class="lbd-num"><span class="lbd-long">Points</span><span class="lbd-short">Pts</span></th>
-            <th class="lbd-num"><span class="lbd-long">Tokens</span><span class="lbd-short">Tok</span></th>
-            <th>${state.phase === "reveal" ? "Pair" : "Pair · played"}</th><th class="lbd-hand-col">Cards left</th></tr></thead>
+          <thead><tr><th>Player</th>
+            <th class="lbd-num" title="Card values won since the last checkpoint. Highest survives the checkpoint."><span class="lbd-long">Points</span><span class="lbd-short">Pts</span></th>
+            <th class="lbd-num" title="One per round won, kept all game. Breaks ties on points."><span class="lbd-long">Tokens</span><span class="lbd-short">Tok</span></th>
+            <th class="lbd-pair">${state.phase === "reveal" ? "Pair" : "Pair · played"}</th></tr></thead>
           <tbody>${tableRows()}</tbody></table>
+          <p class="lbd-explain"><strong>Points</strong> are the card values you've won with since the last checkpoint:
+            the highest survives the checkpoint, then everyone's points go back to 0.
+            <strong>Tokens</strong> count rounds won, are kept all game, and only break ties on points.</p>
           <div class="lbd-key"><span><span class="lbd-card-sm is-won">2</span> won</span>
             <span><span class="lbd-card-sm is-cancelled">3</span> matched, cancelled</span>
             <span><span class="lbd-card-sm is-played">5</span> played</span>
-            <span><span class="lbd-mini is-locked">4</span> locked ${state.phase === "result" ? "next" : "this"} round</span>
-            <span><span class="lbd-mini is-gone">6</span> gone this set</span></div></div>`);
+            <span><span class="lbd-mini is-locked">4</span> your locked card</span>
+            <span><span class="lbd-mini is-gone">6</span> your used card</span></div></div>`);
       put("lbdSide", sidePanel());
     }
 
@@ -432,7 +452,12 @@
         api(`/lone-bid/game/${gameId}/leave`, {}).then(() => { window.location.href = "/lone-bid"; }, (err) => flash(err.message, true));
       }
     });
-    document.addEventListener("change", (e) => { if (e.target.id === "botLevel") botLevel = e.target.value; });
+    document.addEventListener("change", (e) => {
+      if (e.target.id === "botLevel") botLevel = e.target.value;
+      if (e.target.id === "seatCount") {
+        api(`/lone-bid/game/${gameId}/seats`, { seats: Number(e.target.value) }).then(poll, (err) => { flash(err.message, true); poll(); });
+      }
+    });
 
     poll();
     setInterval(poll, 1000);
