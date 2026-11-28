@@ -63,59 +63,27 @@
 
     <div class="card msp-panel">
       <div class="head"><h3>How it works</h3></div>
-      <div class="msp-panel-body msp-rules">
-        <h4>1 · Reveal two</h4>
-        <p>Everyone starts with cards 1 to 8. At the start of a round you secretly pick two cards
-          from your hand ({{ reveal_seconds }} seconds), and every pair is shown at once.</p>
+      <div class="msp-panel-body msp-rules lbd-rules">
+        <ol class="lbd-rule-steps">
+          <li><strong>Show two.</strong> Everyone picks two cards from their hand. All pairs are revealed at once.</li>
+          <li><strong>Play one.</strong> Everyone plays one of their two.</li>
+          <li><strong>Lowest lone number wins.</strong> Numbers played more than once cancel. The lowest
+            number left scores its value in points, plus a token.</li>
+        </ol>
 
-        <h4>2 · Play one</h4>
-        <p>Having seen everyone's pairs, you secretly play one of your two ({{ play_seconds }} seconds).</p>
+        <div class="lbd-example">Played: 1, 1, 2, 3, 5. The 1s cancel, so <strong>2 wins</strong> and scores 2 points.</div>
 
-        <h4>3 · Lowest lone number wins</h4>
-        <p>Every number played more than once cancels out. The lowest number left wins: its player
-          scores points equal to the card (a 4 scores 4) and one token. If every number is
-          matched, nobody wins the round.</p>
+        <h4>Your cards</h4>
+        <p>The card you play is used up. The one you kept can't be shown next round.</p>
 
-        <div class="lbd-example">
-          <strong>Example.</strong> Seven cards are played: 1, 1, 2, 3, 3, 5, 7. The two 1s cancel and the
-          two 3s cancel. The lone numbers left are 2, 5 and 7, so the <strong>2</strong> wins: its player
-          scores 2 points and a token. The 5 and 7 stood alone but weren't the lowest.
-        </div>
+        <h4>Surviving</h4>
+        <p>Every 3 rounds the top scorer survives and leaves. Everyone else's points go back to 0;
+          tokens stay and break ties. The last three play a 6-round final with a full hand:
+          1st wins the prize, 2nd survives, 3rd is eliminated.</p>
+        <p class="msp-muted">{% for p in plans if p.seats > 3 %}{{ p.seats }} seats: {{ p.rounds }} rounds{% if not loop.last %} · {% endif %}{% endfor %}.</p>
 
-        <h4>The catch</h4>
-        <p>The card you play is gone until hands reset. The card you showed but kept is
-          <strong>locked</strong>: you can't reveal it in the next round.</p>
-
-        <h4>Points and tokens</h4>
-        <p><strong>Points</strong> are the card values you've won with since the last checkpoint; they
-          decide who survives, then go back to zero. <strong>Tokens</strong> count the rounds you've won,
-          are kept all game, and only matter to break a tie on points.</p>
-
-        <h4>Checkpoints, resets and the final</h4>
-        <p>Every 3 rounds the top scorer survives and leaves the table, until three players are left.
-          Everyone else goes back to zero points but keeps their tokens. The last three play a
-          6-round final with a fresh hand: the top scorer wins the prize, second survives, and third
-          is eliminated. Hands also come back in full every 6 rounds before the final.</p>
-        <table class="msp-table">
-          <thead><tr><th>Seats</th><th>Rounds</th><th>Checkpoints after round</th><th>Final</th></tr></thead>
-          <tbody>
-            {% for p in plans %}<tr><td><strong>{{ p.seats }}</strong>{% if p.seats == default_seats %} (default){% endif %}</td>
-              <td>{{ p.rounds }}</td><td>{{ p.checkpoints | join(", ") if p.checkpoints else "none" }}</td>
-              <td>rounds {{ p.final_from }}–{{ p.rounds }}</td></tr>{% endfor %}
-          </tbody>
-        </table>
-        <p class="msp-muted">Smaller tables give high cards a real chance: with seven players the low
-          numbers rarely all cancel, so a 7 or 8 almost never wins.</p>
-
-        <h4>House readings</h4>
-        <p class="msp-muted">A tie on points and tokens is settled by a random draw. Locked cards
-          are cleared when hands reset. If you don't choose before the clock runs out, you get a
-          random legal choice. Once every person at the table has survived, the bots play the
-          remaining rounds out straight away. You only see your own remaining cards.</p>
-
-        <h4>The leaderboard</h4>
-        <p class="msp-muted">Winning the prize counts 3, surviving 2, being eliminated 0. Your
-          rating also accounts for the strength of the bots at the table.</p>
+        <p class="msp-muted lbd-small">Small print: run out of time and you get a random pick. Only you see your
+          cards. Leaderboard: prize 3, survived 2, eliminated 0.</p>
       </div>
     </div>
   </div>

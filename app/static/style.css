@@ -9275,3 +9275,10 @@ body.tut-locked {
 .lbd-rank-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .lbd-rank .lbd-badge { flex: none; margin-left: 0; }
 .lbd-over-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+
+/* Lone Bid: the short rules */
+.lbd-rule-steps { margin: 0 0 12px; padding-left: 20px; line-height: 1.6; }
+.lbd-rule-steps li + li { margin-top: 4px; }
+.lbd-rules h4 { margin: 16px 0 4px; }
+.lbd-rules p { margin: 0 0 6px; }
+.lbd-small { font-size: 12.5px; margin-top: 14px !important; }
