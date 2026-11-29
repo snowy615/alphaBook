@@ -61,6 +61,7 @@
     } catch (err) {
       if (err.status === 401) { window.location.href = "/login"; return; }
       flash(err.message, true);
+      return false;
     }
   }
 
@@ -200,6 +201,6 @@
       if (err.status === 401) { window.location.href = "/login"; return; }
     }
     await poll();
-    pollTimer = setInterval(poll, 1000);
+    pollTimer = pollEvery(poll, 1000);
   })();
 })();

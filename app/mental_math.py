@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 router = APIRouter(prefix="/mental-math", tags=["mental-math"])
@@ -580,7 +580,7 @@ async def _record_scores(game_id: str, game_data: dict, results: dict) -> dict:
 
 # ---- Game state (polling) ----
 @router.get("/game/{game_id}/state")
-async def game_state(game_id: str, user: User = Depends(current_user)):
+async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
     """Get current game state for a player."""
     doc = await db_module.db.collection("mental_math_games").document(game_id).get()
     if not doc.exists:

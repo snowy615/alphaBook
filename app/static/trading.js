@@ -94,8 +94,8 @@
     pollBook();
     pollTrades();
     if (!pollingInterval) {
-      pollingInterval = setInterval(pollBook, 2000);
-      setInterval(pollTrades, 2500);
+      pollingInterval = pollEvery(pollBook, 2000);
+      pollEvery(pollTrades, 2500);
     }
   }
 
@@ -980,13 +980,12 @@
   startPolling();
   initAuthUI();
   loadNews();
-  setInterval(loadNews, 5000);
+  pollEvery(loadNews, 5000, { hiddenMs: 30000 });
 
   loadMyOrders();
-  setInterval(() => {
+  pollEvery(async () => {
     if (isAuthed) {
-      loadMyOrders();
-      updatePosition();
+      await Promise.all([loadMyOrders(), updatePosition()]);
     }
-  }, 3000);
+  }, 3000, { hiddenMs: 15000 });
 })();

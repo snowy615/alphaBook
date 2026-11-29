@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 router = APIRouter(prefix="/poker-auction", tags=["poker-auction"])
@@ -704,7 +704,7 @@ async def submit_post_bid(game_id: str, req: PostBidRequest, user: User = Depend
 
 # ---- Game state ----
 @router.get("/game/{game_id}/state")
-async def game_state(game_id: str, user: User = Depends(current_user)):
+async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
     doc = await db_module.db.collection("poker_auction_games").document(game_id).get()
     if not doc.exists:
         raise HTTPException(status_code=404, detail="Game not found")

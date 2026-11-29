@@ -55,13 +55,14 @@
                 return;
             }
             console.error("Poll error:", e);
+            return false;
         }
     }
 
     let pollTimer = null;
     function startPolling() {
         pollState();
-        pollTimer = setInterval(pollState, POLL_MS);
+        pollTimer = pollEvery(pollState, POLL_MS);
     }
     function stopPolling() {
         if (pollTimer) clearInterval(pollTimer);

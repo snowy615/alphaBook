@@ -88,6 +88,7 @@
         render();
       } catch (err) {
         if (err.status === 401) window.location.href = "/login";
+        return false;
       }
     }
 
@@ -391,7 +392,7 @@
     }
 
     poll();
-    setInterval(poll, 1000);
+    pollEvery(poll, 1000);
   }
 
   // ── Boot ──────────────────────────────────────────────────────────────

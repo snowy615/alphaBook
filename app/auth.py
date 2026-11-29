@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio, os, datetime as dt, hashlib, html, logging, re, secrets
+import asyncio, os, datetime as dt, hashlib, html, logging, re, secrets, time
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Request, Form, HTTPException, status
@@ -169,6 +169,31 @@ async def current_user(
         raise HTTPException(status_code=403, detail="Account has been suspended")
 
     return user
+
+# Pages that poll once a second (a game table) would otherwise read the
+# user's document on every poll. This dependency remembers who a token
+# belongs to for a short while; use it only on read-only polling endpoints,
+# never where the request changes anything.
+POLL_USER_SECONDS = 30
+_poll_users: Dict[str, tuple] = {}
+
+
+async def current_user_for_polling(
+    request: Request,
+    creds: HTTPAuthorizationCredentials = Depends(http_bearer),
+) -> User:
+    token = request.cookies.get(COOKIE_NAME) or (
+        creds.credentials if creds and creds.scheme.lower() == "bearer" else None)
+    now = time.monotonic()
+    hit = _poll_users.get(token) if token else None
+    if hit and now - hit[0] < POLL_USER_SECONDS:
+        return hit[1]
+    user = await current_user(request, creds)
+    if len(_poll_users) > 2000:
+        _poll_users.clear()
+    _poll_users[token] = (now, user)
+    return user
+
 
 # ----- one person, one account, one application -----
 # The same student can reach us at a Gmail, a college address and a central

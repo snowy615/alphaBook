@@ -310,3 +310,111 @@ class TestFeedback:
             out = feedback.analyse("lone_bid", {"place": place, "seats": 4, "points": 7, "turns_won": 6,
                                                 "turns_played": 24, "cancelled": 9, "best_win": 5})
             assert out["headline"] and out["stats"] and out["notes"]
+
+
+class _Doc:
+    def __init__(self, data):
+        self._data = data
+        self.exists = data is not None
+
+    def to_dict(self):
+        return dict(self._data) if self._data is not None else None
+
+
+class _CountingRef:
+    def __init__(self, store, key, counts):
+        self.store, self.key, self.counts = store, key, counts
+
+    async def get(self):
+        self.counts["get"] += 1
+        return _Doc(self.store.get(self.key))
+
+    async def set(self, data):
+        self.counts["set"] += 1
+        self.store[self.key] = data
+
+
+class _CountingDB:
+    def __init__(self):
+        self.store, self.counts = {}, {"get": 0, "set": 0}
+
+    def collection(self, _name):
+        return self
+
+    def document(self, key):
+        return _CountingRef(self.store, key, self.counts)
+
+
+class TestCache:
+    def test_a_poll_that_changes_nothing_never_reaches_the_database(self, monkeypatch):
+        import asyncio
+        from app import db as db_module
+        fake = _CountingDB()
+        monkeypatch.setattr(db_module, "db", fake, raising=False)
+        monkeypatch.setattr(lb, "_cache", {})
+        g = make_game(3)
+        fake.store["t1"] = g
+
+        async def go():
+            await lb.state("t1", FakeUser("u0"))              # first read comes from Firestore
+            for _ in range(20):
+                await lb.state("t1", FakeUser("u1"))          # nothing due: memory only
+            return dict(fake.counts)
+
+        assert asyncio.run(go()) == {"get": 1, "set": 0}
+
+    def test_changes_are_still_written_through(self, monkeypatch):
+        import asyncio
+        from app import db as db_module
+        fake = _CountingDB()
+        monkeypatch.setattr(db_module, "db", fake, raising=False)
+        monkeypatch.setattr(lb, "_cache", {})
+        fake.store["t2"] = make_game(3)
+
+        async def go():
+            await lb.reveal("t2", lb.RevealRequest(cards=[1, 2]), FakeUser("u0"))
+            return fake.counts["set"], fake.store["t2"]["reveals"].get("u0")
+
+        assert asyncio.run(go()) == (1, [1, 2])
+
+    def test_an_old_entry_is_read_again(self, monkeypatch):
+        import asyncio
+        from app import db as db_module
+        fake = _CountingDB()
+        monkeypatch.setattr(db_module, "db", fake, raising=False)
+        monkeypatch.setattr(lb, "_cache", {})
+        fake.store["t3"] = make_game(3)
+
+        async def go():
+            await lb._load("t3")
+            t, game = lb._cache["t3"]
+            lb._cache["t3"] = (t - lb.CACHE_SECONDS - 1, game)
+            await lb._load("t3")
+            return fake.counts["get"]
+
+        assert asyncio.run(go()) == 2
+
+
+class TestPollingLogin:
+    def test_the_poll_remembers_who_a_token_belongs_to(self, monkeypatch):
+        import asyncio
+        from app import auth
+
+        calls = []
+
+        async def fake_current_user(request, creds):
+            calls.append(1)
+            return FakeUser("u9", "nine")
+
+        class Req:
+            cookies = {auth.COOKIE_NAME: "tok-abc"}
+
+        monkeypatch.setattr(auth, "current_user", fake_current_user)
+        monkeypatch.setattr(auth, "_poll_users", {})
+
+        async def go():
+            for _ in range(5):
+                user = await auth.current_user_for_polling(Req(), None)
+            return user.id
+
+        assert asyncio.run(go()) == "u9" and len(calls) == 1

@@ -34,12 +34,13 @@
       render(state);
     } catch (e) {
       console.error("Poll error:", e);
+      return false;
     }
   }
 
   function startPolling() {
     poll();
-    pollTimer = setInterval(poll, 1000);
+    pollTimer = pollEvery(poll, 1000);
   }
 
   // State hash for smart re-render

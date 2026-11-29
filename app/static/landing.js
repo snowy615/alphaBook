@@ -445,5 +445,5 @@
   initAuthUI();
   initFlagshipMap();
   pollTicker();
-  setInterval(pollTicker, 4000);
+  pollEvery(pollTicker, 4000, { hiddenMs: 30000 });
 })();

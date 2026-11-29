@@ -46,7 +46,7 @@ from pydantic import BaseModel
 
 from app import db as db_module
 from app.admin import require_admin
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -301,7 +301,7 @@ async def start(user: User = Depends(current_user)):
 
 
 @router.get("/state")
-async def state(user: User = Depends(current_user)):
+async def state(user: User = Depends(current_user_for_polling)):
     uid = str(user.id)
     session = await _load(uid)
     if session is None:

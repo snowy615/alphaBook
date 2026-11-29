@@ -561,7 +561,7 @@
       stopRoomPoll();
       renderRoomPlayers(state);
       show("roomLobby");
-      roomPoll = setInterval(pollRoom, 2000);
+      roomPoll = pollEvery(pollRoom, 2000);
     }
 
     async function createRoom() {

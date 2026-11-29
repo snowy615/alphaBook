@@ -56,12 +56,13 @@
       lastStatus = state.status;
     } catch (e) {
       console.error("Poll error:", e);
+      return false;
     }
   }
 
   function startPolling() {
     poll();
-    pollTimer = setInterval(poll, 3000);
+    pollTimer = pollEvery(poll, 3000);
   }
 
   // ---- Main render ----

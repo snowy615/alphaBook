@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 router = APIRouter(prefix="/headline", tags=["headline"])
@@ -424,7 +424,7 @@ async def trade(game_id: str, req: TradeRequest, user: User = Depends(current_us
 
 # ---- Game state ----
 @router.get("/game/{game_id}/state")
-async def game_state(game_id: str, user: User = Depends(current_user)):
+async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
     doc = await db_module.db.collection("headline_games").document(game_id).get()
     if not doc.exists:
         raise HTTPException(status_code=404, detail="Game not found")

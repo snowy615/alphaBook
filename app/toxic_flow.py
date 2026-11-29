@@ -62,7 +62,7 @@ from pydantic import BaseModel, Field
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -766,7 +766,7 @@ async def choose(game_id: str, req: ChoiceRequest, user: User = Depends(current_
 
 
 @router.get("/game/{game_id}/state")
-async def state(game_id: str, user: User = Depends(current_user)):
+async def state(game_id: str, user: User = Depends(current_user_for_polling)):
     """
     Polled by the table. Also the clock: a claim whose window has expired is
     resolved here, so play advances without a background task.

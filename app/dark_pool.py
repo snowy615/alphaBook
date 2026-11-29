@@ -59,7 +59,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -946,6 +946,6 @@ async def next_print(game_id: str, user: User = Depends(current_user)):
 
 
 @router.get("/game/{game_id}/state")
-async def state(game_id: str, user: User = Depends(current_user)):
+async def state(game_id: str, user: User = Depends(current_user_for_polling)):
     ref, game = await _load(game_id)
     return _state_view(game, game_id, user)

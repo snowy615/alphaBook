@@ -44,7 +44,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -747,7 +747,7 @@ async def room_start(room_id: str, user: User = Depends(current_user)):
 
 
 @router.get("/room/{room_id}/state")
-async def room_state(room_id: str, user: User = Depends(current_user)):
+async def room_state(room_id: str, user: User = Depends(current_user_for_polling)):
     room = _rooms.get(room_id)
     if room is None:
         raise HTTPException(status_code=404, detail="Room not found (it may have expired)")

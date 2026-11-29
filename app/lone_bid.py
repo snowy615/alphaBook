@@ -43,6 +43,7 @@ import logging
 import math
 import random
 import string
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -54,7 +55,7 @@ from pydantic import BaseModel, Field
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -625,12 +626,45 @@ def _lock(game_id: str) -> asyncio.Lock:
     return _locks.setdefault(game_id, asyncio.Lock())
 
 
+# Every open table asks for its state once a second, so a busy evening is
+# dozens of requests a second. The app runs on one instance, so live tables
+# are kept in memory: a poll that changes nothing never touches Firestore,
+# and every change is still written through. An entry is re-read after
+# CACHE_SECONDS so that, during a deploy, a table picks up what the other
+# revision wrote.
+CACHE_SECONDS = 20
+CACHE_DROP_SECONDS = 15 * 60
+_cache: Dict[str, Tuple[float, dict]] = {}
+
+
+def _remember(game_id: str, game: dict) -> None:
+    now = time.monotonic()
+    _cache[game_id] = (now, game)
+    if len(_cache) > 200:                      # forget tables nobody has touched for a while
+        for gid, (t, _) in list(_cache.items()):
+            if now - t > CACHE_DROP_SECONDS:
+                _cache.pop(gid, None)
+                if not _lock(gid).locked():
+                    _locks.pop(gid, None)
+
+
 async def _load(game_id: str) -> Tuple[Any, dict]:
     ref = db_module.db.collection(COLLECTION).document(game_id)
+    hit = _cache.get(game_id)
+    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return ref, hit[1]
     doc = await ref.get()
     if not doc.exists:
+        _cache.pop(game_id, None)
         raise HTTPException(404, "Table not found")
-    return ref, (doc.to_dict() or {})
+    game = doc.to_dict() or {}
+    _remember(game_id, game)
+    return ref, game
+
+
+async def _save(ref, game_id: str, game: dict) -> None:
+    await ref.set(game)
+    _remember(game_id, game)
 
 
 async def _record_results(game: dict, game_id: str) -> None:
@@ -665,7 +699,7 @@ async def _settle(ref, game: dict, game_id: str, changed: bool) -> None:
         await _record_results(game, game_id)
         changed = True
     if changed:
-        await ref.set(game)
+        await _save(ref, game_id, game)
 
 
 # ── Requests ─────────────────────────────────────────────────────────────────
@@ -734,7 +768,7 @@ async def create_game(req: Optional[SeatsRequest] = None, user: User = Depends(c
         "created_by": str(user.id), "host_name": user.username,
         "created_at": _now().isoformat(), "scored": False,
     }
-    await db_module.db.collection(COLLECTION).document(game_id).set(game)
+    await _save(db_module.db.collection(COLLECTION).document(game_id), game_id, game)
     return {"ok": True, "game_id": game_id, "join_code": game["join_code"]}
 
 
@@ -756,7 +790,7 @@ async def join_game(req: JoinRequest, user: User = Depends(current_user)):
         if len(players(game)) >= plan(game)["seats"]:
             raise HTTPException(400, f"That table is full ({plan(game)['seats']} seats)")
         game["players"].append(new_player(uid, user.username))
-        await ref.set(game)
+        await _save(ref, doc.id, game)
     return {"ok": True, "game_id": doc.id}
 
 
@@ -773,7 +807,7 @@ async def set_seats(game_id: str, req: SeatsRequest, user: User = Depends(curren
         if seats < len(players(game)):
             raise HTTPException(400, f"{len(players(game))} people are already seated")
         game["seats"] = seats
-        await ref.set(game)
+        await _save(ref, game_id, game)
     return {"ok": True, "seats": seats}
 
 
@@ -788,7 +822,7 @@ async def leave_lobby(game_id: str, user: User = Depends(current_user)):
         if game.get("created_by") == uid:
             raise HTTPException(400, "You're the host: start the game or just leave the page")
         game["players"] = [p for p in players(game) if p["user_id"] != uid]
-        await ref.set(game)
+        await _save(ref, game_id, game)
     return {"ok": True}
 
 
@@ -801,7 +835,7 @@ async def start_game(game_id: str, req: StartRequest, user: User = Depends(curre
         if game.get("status") != "lobby":
             return {"ok": True, "status": game.get("status")}
         start(game, req.bot_level)
-        await ref.set(game)
+        await _save(ref, game_id, game)
     return {"ok": True, "status": "playing"}
 
 
@@ -847,7 +881,7 @@ async def next_turn(game_id: str, req: NextRequest, user: User = Depends(current
 
 
 @router.get("/game/{game_id}/state")
-async def state(game_id: str, user: User = Depends(current_user)):
+async def state(game_id: str, user: User = Depends(current_user_for_polling)):
     """Polled by the table, and the table's clock: a phase whose time is up
     is closed here, so play moves on without a background task."""
     async with _lock(game_id):

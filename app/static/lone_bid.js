@@ -83,17 +83,37 @@
     let busy = false;
     let botLevel = "normal";
 
+    // One request at a time: the next poll is scheduled only once the last
+    // one has answered, so a slow server never gets a pile of them. A
+    // background tab, or a server that's struggling, is asked less often.
+    let polling = false;
+    let failures = 0;
     async function poll() {
-      if (busy) return;
+      if (busy || polling) return;
+      polling = true;
       try {
         state = await api(`/lone-bid/game/${gameId}/state`);
+        failures = 0;
         render();
       } catch (err) {
         if (err.status === 401) window.location.href = "/login";
+        failures += 1;
       }
+      polling = false;
+    }
+    function pollDelay() {
+      if (failures) return Math.min(10000, 1000 * 2 ** failures);
+      if (state && state.status === "finished") return 15000;
+      if (document.hidden) return 5000;
+      return state && state.status === "lobby" ? 2000 : 1000;
+    }
+    async function pollLoop() {
+      await poll();
+      setTimeout(pollLoop, pollDelay());
     }
 
     async function send(path, body) {
+      if (busy) return;           // a second click while the first is on its way
       busy = true;
       let fresh = false;
       try {
@@ -413,8 +433,8 @@
       }
     });
 
-    poll();
-    setInterval(poll, 1000);
+    pollLoop();
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
   }
 
   (async () => {

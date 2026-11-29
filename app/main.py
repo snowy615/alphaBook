@@ -206,9 +206,18 @@ class NewsOut(BaseModel):
     class Config:
         from_attributes = True
 
+# Every open trading page asks for the news every few seconds; one read per
+# NEWS_CACHE_SECONDS serves all of them.
+NEWS_CACHE_SECONDS = 5
+_news_cache: Dict[int, tuple] = {}
+
+
 @app.get("/news", response_model=List[NewsOut])
 async def get_news(limit: int = 20):
-    # Firestore fetch
+    limit = max(1, min(int(limit), 100))
+    hit = _news_cache.get(limit)
+    if hit and time.monotonic() - hit[0] < NEWS_CACHE_SECONDS:
+        return hit[1]
     news_ref = db_module.db.collection("market_news").order_by("created_at", direction=firestore_module.Query.DESCENDING).limit(limit)
     docs = await news_ref.get()
     items = []
@@ -216,6 +225,7 @@ async def get_news(limit: int = 20):
         data = d.to_dict()
         # id is not in data usually if we dont put it there
         items.append(NewsOut(id=d.id, **data))
+    _news_cache[limit] = (time.monotonic(), items)
     return items
 
 # Startup logic is handled by the lifespan context manager above.

@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import feedback as fb
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -343,7 +343,7 @@ async def submit_answers(game_id: str, req: SubmitRequest, user: User = Depends(
 
 # ---- Game state (polling) ----
 @router.get("/game/{game_id}/state")
-async def game_state(game_id: str, user: User = Depends(current_user)):
+async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
     """Get current game state for a player."""
     doc = await db_module.db.collection("fiveos_games").document(game_id).get()
     if not doc.exists:
