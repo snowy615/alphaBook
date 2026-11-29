@@ -86,7 +86,7 @@ def plan(game: dict) -> Dict[str, Any]:
 
 REVEAL_SECONDS = 40
 PLAY_SECONDS = 25
-RESULT_SECONDS = 7
+RESULT_SECONDS = 15                    # the host can move on sooner
 
 BOT_LEVELS = ("noob", "normal", "good", "cracked")
 BOT_NAMES = ("Ada", "Boris", "Cleo", "Dmitri", "Esme", "Felix", "Gia")
@@ -381,6 +381,17 @@ def _everyone_in(game: dict, key: str) -> bool:
     return all(p["user_id"] in chosen for p in active(game))
 
 
+def skip_result(game: dict, round_no: int, turn: int, now: Optional[dt.datetime] = None) -> bool:
+    """End the result step now, if the table is still showing the result of
+    ``round_no``/``turn`` (so a double click can't skip the next one too)."""
+    if game.get("status") != "playing" or game.get("phase") != "result":
+        return False
+    if (int(game.get("round") or 0), int(game.get("turn") or 0)) != (int(round_no), int(turn)):
+        return False
+    game["deadline"] = (now or _now()).isoformat()
+    return True
+
+
 def _deadline_passed(game: dict, now: dt.datetime) -> bool:
     deadline = _parse(game.get("deadline"))
     return deadline is not None and now >= deadline
@@ -535,6 +546,10 @@ def _public_player(game: dict, p: dict, viewer: str) -> Dict[str, Any]:
            "is_me": uid == viewer, "score": int(p.get("score", 0)), "status": p.get("status")}
     if uid == viewer:          # what's left in a hand is yours alone to see
         row["hand"], row["locked"] = sorted(p.get("hand") or []), p.get("locked")
+    elif phase == "reveal" and p.get("status") == "active":
+        # Everyone saw last turn's pairs and plays, so the card each player
+        # kept (and can't show now) is public. The cards they've used aren't sent.
+        row["locked"] = p.get("locked")
     if p.get("status") == "active" and phase in ("reveal", "play"):
         row["ready"] = uid in (game.get("reveals" if phase == "reveal" else "plays") or {})
     # Pairs are secret until the reveal closes; plays until the round resolves.
@@ -675,6 +690,11 @@ class PlayRequest(BaseModel):
     card: int
 
 
+class NextRequest(BaseModel):
+    round: int
+    turn: int
+
+
 # ── Pages ────────────────────────────────────────────────────────────────────
 
 @router.get("", include_in_schema=False)
@@ -809,6 +829,21 @@ async def reveal(game_id: str, req: RevealRequest, user: User = Depends(current_
 @router.post("/game/{game_id}/play")
 async def play(game_id: str, req: PlayRequest, user: User = Depends(current_user)):
     return await _act(game_id, user, lambda g, uid: submit_play(g, uid, req.card))
+
+
+@router.post("/game/{game_id}/next")
+async def next_turn(game_id: str, req: NextRequest, user: User = Depends(current_user)):
+    """The host moves on from a result before its time is up."""
+    async with _lock(game_id):
+        ref, game = await _load(game_id)
+        if game.get("created_by") != str(user.id) and not user.is_admin:
+            raise HTTPException(403, "Only the host can move the table on")
+        changed = advance(game)
+        if skip_result(game, req.round, req.turn):
+            advance(game)
+            changed = True
+        await _settle(ref, game, game_id, changed)
+        return state_view(game, game_id, user)
 
 
 @router.get("/game/{game_id}/state")

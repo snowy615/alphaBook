@@ -127,6 +127,10 @@
 
     function pairCell(p) {
       const r = state.result;
+      if (!p.revealed && state.phase === "reveal" && p.locked != null) {
+        return `<span class="lbd-card-sm is-locked" title="${esc(p.username)} can't show ${p.locked} this turn">${p.locked}</span>
+          <span class="msp-muted lbd-locked-note">locked</span>`;
+      }
       if (!p.revealed) return '<span class="msp-muted">—</span>';
       return p.revealed.map((c) => {
         const played = p.played === c && (state.phase === "result" || state.phase === "done" || p.is_me);
@@ -192,8 +196,13 @@
         else if (r.cancelled.includes(me.played)) mine = `Your ${me.played} was matched, so it cancelled out.`;
         else if (r.value) mine = `Your ${me.played} stood alone, but ${r.value} was lower.`;
       }
+      const next = r.final ? "See the ranking" : r.round_over ? `Start round ${r.round + 1}` : "Next turn";
+      const skip = state.is_host && state.phase === "result"
+        ? `<div class="lbd-next"><button class="btn primary" id="nextBtn" type="button" data-round="${state.round}" data-turn="${state.turn}">${next}</button>
+            <span class="msp-muted">You're the host. Otherwise it moves on when the clock runs out.</span></div>`
+        : "";
       return `<div class="lbd-result">${head} <span class="msp-muted">${extra.join(" ")}</span>
-        ${mine ? `<div class="lbd-mine">${mine}</div>` : ""}${banner}</div>`;
+        ${mine ? `<div class="lbd-mine">${mine}</div>` : ""}${banner}${skip}</div>`;
     }
 
     function previousLine() {
@@ -201,16 +210,6 @@
       if (!r) return "";
       const what = r.winner ? `${esc(r.winner)} won with a lone ${r.value}` : "nobody won (every number was matched)";
       return `<div class="lbd-prev">Last turn: ${what}${r.cancelled.length ? `; ${r.cancelled.join(", ")} cancelled` : ""}.</div>`;
-    }
-
-    // How many of the others showed each number, for the play decision.
-    function shownByOthers() {
-      const counts = {};
-      state.players.forEach((p) => {
-        if (p.is_me || p.status !== "active" || !p.revealed) return;
-        p.revealed.forEach((c) => { counts[c] = (counts[c] || 0) + 1; });
-      });
-      return counts;
     }
 
     function myCards() {
@@ -258,18 +257,12 @@
         if (my.played) {
           return `<div class="lbd-action">You played <span class="lbd-card-sm is-played">${my.played}</span>. Waiting for ${waiting} more…</div>`;
         }
-        const shown = shownByOthers();
-        const others = state.players.filter((p) => !p.is_me && p.status === "active").length;
         return `<div class="lbd-action">
           <div class="lbd-prompt">Play one of your two. The other is locked next turn.</div>
           <div class="lbd-hand">${(my.revealed || []).map((c) => {
-            const n = shown[c] || 0;
             return `<button type="button" class="lbd-card lbd-card-play" data-play="${c}">${c}
-              <span class="lbd-play-label">Play ${c}</span>
-              <span class="lbd-shown${n ? " is-risky" : ""}">${n ? `${n} other${n === 1 ? "" : "s"} showed ${c}` : "nobody else showed it"}</span></button>`;
+              <span class="lbd-play-label">Play ${c}</span></button>`;
           }).join("")}</div>
-          <div class="lbd-tally">On show from the other ${others}: ${CARDS.filter((c) => shown[c]).map((c) =>
-            `<span class="lbd-tally-item"><strong>${c}</strong>×${shown[c]}</span>`).join("") || "nothing"}</div>
         </div>`;
       }
       return "";
@@ -375,7 +368,7 @@
           <div class="lbd-key"><span><span class="lbd-card-sm is-won">2</span> won</span>
             <span><span class="lbd-card-sm is-cancelled">3</span> matched, cancelled</span>
             <span><span class="lbd-card-sm is-played">5</span> played</span>
-            <span><span class="lbd-mini is-locked">4</span> your locked card</span>
+            <span><span class="lbd-card-sm is-locked">4</span> locked: can't be shown this turn</span>
             <span><span class="lbd-mini is-gone">6</span> your used card</span></div></div>`);
       put("lbdSide", sidePanel());
     }
@@ -394,6 +387,12 @@
       if (playBtn) { send("play", { card: Number(playBtn.dataset.play) }); return; }
       if (e.target.closest("#revealBtn") && picked.length === 2) { send("reveal", { cards: picked }); return; }
       if (e.target.closest("#startBtn")) { send("start", { bot_level: botLevel }); return; }
+      const nextBtn = e.target.closest("#nextBtn");
+      if (nextBtn) {
+        nextBtn.disabled = true;
+        send("next", { round: Number(nextBtn.dataset.round), turn: Number(nextBtn.dataset.turn) });
+        return;
+      }
       if (e.target.closest("#copyCode")) {
         navigator.clipboard.writeText(state.join_code).then(() => flash("Code copied."), () => flash(`The code is ${state.join_code}`));
         return;

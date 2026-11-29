@@ -251,6 +251,23 @@ class TestRounds:
         assert g["phase"] == "play" and not g["plays"]
 
 
+class TestSkip:
+    def test_the_host_can_end_a_result_early_but_only_that_one(self):
+        g = make_game(3)
+        run_round(g, {uid: [1, 2] for uid in ids(g)}, {uid: 1 for uid in ids(g)})
+        assert g["phase"] == "result"
+        assert not lb.skip_result(g, 1, 2)                              # not the result on screen
+        assert lb.skip_result(g, 1, 1)
+        lb.advance(g, rng=random.Random(0))
+        assert (g["turn"], g["phase"]) == (2, "reveal")
+        assert not lb.skip_result(g, 1, 1)                              # a second click does nothing
+
+    def test_the_result_lasts_fifteen_seconds(self):
+        g = make_game(3)
+        run_round(g, {uid: [1, 2] for uid in ids(g)}, {uid: 1 for uid in ids(g)})
+        assert lb._seconds_left(g) in (14, 15) and lb._phase_total(g) == 15
+
+
 class TestTableSize:
     def test_every_size_plays_three_rounds(self):
         for n in range(lb.MIN_SEATS, lb.MAX_SEATS + 1):
@@ -270,11 +287,21 @@ class TestTableSize:
     def test_old_tables_without_a_size_play_as_seven(self):
         assert lb.plan({})["seats"] == 7
 
-    def test_opponents_cards_are_never_sent(self):
-        g = make_game()
+    def test_opponents_hands_are_never_sent_but_their_locked_card_is_while_choosing(self):
+        g = make_game(3)
+        run_round(g, {"u0": [1, 5], "u1": [2, 6], "u2": [3, 7]}, {"u0": 1, "u1": 2, "u2": 3})
         seen = lb.state_view(g, "g", FakeUser("u1"))
-        for p in seen["players"]:
-            assert ("hand" in p) == p["is_me"] and ("locked" in p) == p["is_me"]
+        assert all(("hand" in p) == p["is_me"] for p in seen["players"])
+        assert all("locked" not in p for p in seen["players"] if not p["is_me"])   # not during the result
+        next_round(g)
+        seen = lb.state_view(g, "g", FakeUser("u1"))
+        others = {p["user_id"]: p for p in seen["players"] if not p["is_me"]}
+        assert others["u0"]["locked"] == 5 and others["u2"]["locked"] == 7
+        assert all("hand" not in p for p in others.values())                      # used cards stay hidden
+        reveal_all(g, {"u0": [2, 3], "u1": [3, 4], "u2": [1, 2]})
+        lb.advance(g, rng=random.Random(0))
+        seen = lb.state_view(g, "g", FakeUser("u1"))
+        assert g["phase"] == "play" and all("locked" not in p for p in seen["players"] if not p["is_me"])
 
 
 class TestFeedback:
