@@ -30,8 +30,9 @@
   <div class="container">
     <div class="msp-hero">
       <h2>Lone Bid</h2>
-      <p>Cards 1 to 8. Each round the lowest number that nobody else played wins. Show two
-        cards, see everyone else's, then play one. Three rounds; most points wins.</p>
+      <p>Cards 1 to 8. Each turn the lowest number that nobody else played wins. Show two
+        cards, see everyone else's, then play one. A round lasts until all your cards are played;
+        most points after three rounds wins.</p>
     </div>
 
     <div id="msg" class="msp-msg hidden"></div>
@@ -64,27 +65,20 @@
       <div class="head"><h3>How it works</h3></div>
       <div class="msp-panel-body msp-rules lbd-rules">
         <ol class="lbd-rule-steps">
-          <li><strong>Show two.</strong> Everyone picks two cards from their hand. All pairs are revealed at once.</li>
-          <li><strong>Play one.</strong> Everyone plays one of their two.</li>
-          <li><strong>Lowest lone number wins.</strong> Numbers played more than once cancel. The lowest
-            number left scores its value in points.</li>
+          <li>Each round, everyone starts with cards 1 to 8.</li>
+          <li>Each turn, pick two cards to show. Everyone's pairs are revealed at once.</li>
+          <li>Play one of your two. The card you play is used up; the other can't be shown next turn.</li>
+          <li>Numbers played more than once cancel. The lowest number left scores its value in points.
+            For example, if 1, 1, 2, 3 and 5 are played, the 1s cancel and 2 scores 2 points.</li>
+          <li>The round ends when all 8 cards have been played. Then everyone gets 1 to 8 back.</li>
+          <li>After 3 rounds, the most points wins. Equal points share a place.</li>
+          <li>If time runs out, you get a random pick. Only you can see your cards.</li>
         </ol>
-
-        <div class="lbd-example">Played: 1, 1, 2, 3, 5. The 1s cancel, so <strong>2 wins</strong> and scores 2 points.</div>
-
-        <h4>Your cards</h4>
-        <p>The card you play is used up. The one you kept can't be shown next round.</p>
-
-        <h4>Winning</h4>
-        <p>The game is 3 rounds. Most points wins, and everyone is ranked by points.</p>
-
-        <p class="msp-muted lbd-small">Small print: run out of time and you get a random pick. Only you see your
-          cards. Equal points share a place. The leaderboard records your points.</p>
       </div>
     </div>
   </div>
 
-  <script src="/static/lone_bid.js?v=7"></script>
+  <script src="/static/lone_bid.js?v=8"></script>
 </body>
 
 </html>

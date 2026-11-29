@@ -107,8 +107,8 @@
       {
         icon: ICON.cards,
         name: "Lone Bid",
-        blurb: "Cards 1 to 8: show two, play one, and the lowest number nobody else played wins. " +
-               "Most points after three rounds wins. Bots fill empty seats.",
+        blurb: "Cards 1 to 8: show two, play one, and the lowest number nobody else played wins each turn. " +
+               "A round lasts until every card is played; most points after three rounds wins. Bots fill empty seats.",
         chips: ["3–7 players", "Game theory", "3 rounds"],
         href: "/lone-bid",
         mode: "lone_bid",

@@ -2,9 +2,11 @@
 Lone Bid — the lowest number nobody else played wins.
 =====================================================
 
-Three to seven seats (four by default), cards numbered 1 to 8, three rounds.
+Three to seven seats (four by default). Everyone starts each round with
+cards 1 to 8, and a round lasts until all eight are played: eight turns.
+A game is three rounds.
 
-Each round:
+Each turn:
 
 1. **Reveal two.** Everyone secretly picks two cards from their hand; the
    pairs are shown together.
@@ -12,17 +14,18 @@ Each round:
    two.
 3. **Resolve.** Every number played more than once cancels out. The lowest
    number left wins: its player scores its face value in points. The card you
-   played is gone for the rest of the game; the one you showed but kept is
-   locked for the next round.
+   played is gone; the one you showed but kept is locked for the next turn.
+
+Near the end of a round the choice runs out: with only one or two cards you
+may show, they are shown for you, and with only one shown it is played for
+you (the last two turns of every round play themselves).
 
 After three rounds the most points wins, and everyone is ranked by points.
 Equal points share a place. Nobody is eliminated.
 
-House readings, where the rules leave room:
+Anyone who hasn't chosen when the clock runs out gets a random legal choice.
 
-* Anyone who hasn't chosen when the clock runs out gets a random legal choice.
-
-Every round's choices are secret until the phase closes, so the server holds
+Every turn's choices are secret until the phase closes, so the server holds
 them and the state endpoint shows only your own, as it does what's left in
 your hand.
 
@@ -66,14 +69,15 @@ MODE = "lone_bid"
 # ── Rules ────────────────────────────────────────────────────────────────────
 CARDS = tuple(range(1, 9))
 ROUNDS = 3
+TURNS = len(CARDS)                     # a round lasts until every card is played
 DEFAULT_SEATS = 4
 MIN_SEATS, MAX_SEATS = 3, 7
 OLD_TABLE_SEATS = 7                    # tables made before seats were a choice
 
 
 def plan_for(seats: int) -> Dict[str, Any]:
-    """The table size and length. Every size plays the same three rounds."""
-    return {"seats": max(MIN_SEATS, min(MAX_SEATS, int(seats))), "rounds": ROUNDS}
+    """The table size and length. Every size plays three rounds of eight turns."""
+    return {"seats": max(MIN_SEATS, min(MAX_SEATS, int(seats))), "rounds": ROUNDS, "turns": TURNS}
 
 
 def plan(game: dict) -> Dict[str, Any]:
@@ -109,7 +113,7 @@ def _parse(ts: Any) -> Optional[dt.datetime]:
 def new_player(uid: str, username: str, bot_skill: Optional[str] = None) -> Dict[str, Any]:
     p = {"user_id": uid, "username": username, "is_bot": bot_skill is not None,
          "hand": list(CARDS), "locked": None, "score": 0, "status": "active",
-         "rounds_played": 0, "rounds_won": 0, "points_total": 0,
+         "turns_played": 0, "turns_won": 0, "points_total": 0,
          "cancelled": 0, "best_win": 0}
     if bot_skill is not None:
         p["bot_skill"] = bot_skill
@@ -129,8 +133,9 @@ def active(game: dict) -> List[dict]:
 
 
 def available(p: dict) -> List[int]:
-    """What this player may reveal this round: their hand less the locked card."""
-    return sorted(c for c in p.get("hand") or [] if c != p.get("locked"))
+    """What this player may reveal this turn: their hand less the locked card."""
+    hand = p.get("hand") or []
+    return sorted(c for c in hand if c != p.get("locked")) or sorted(hand)
 
 
 def fill_bots(game: dict, level: str) -> None:
@@ -146,7 +151,8 @@ def fill_bots(game: dict, level: str) -> None:
 
 def _log(game: dict, text: str) -> None:
     entries = game.get("log") or []
-    entries.append({"t": _now().isoformat(timespec="seconds"), "round": game.get("round"), "text": text})
+    entries.append({"t": _now().isoformat(timespec="seconds"), "round": game.get("round"), "turn": game.get("turn"),
+                    "text": text})
     game["log"] = entries[-60:]
 
 
@@ -298,8 +304,20 @@ def _open(game: dict, phase: str, seconds: int, rng: random.Random, now: Optiona
     game["deadline"] = ((now or _now()) + dt.timedelta(seconds=seconds)).isoformat()
     if phase == "reveal":
         game["reveals"], game["plays"] = {}, {}
+    _force(game)
     if phase in ("reveal", "play"):
         _bots_act(game, rng)
+
+
+def _force(game: dict) -> None:
+    """Make the choices nobody has: show the only cards you may show, play
+    the only card you showed."""
+    for p in active(game):
+        uid = p["user_id"]
+        if game.get("phase") == "reveal" and len(available(p)) <= 2:
+            game["reveals"][uid] = available(p)
+        if game.get("phase") == "play" and len((game.get("reveals") or {}).get(uid) or []) == 1:
+            game["plays"][uid] = game["reveals"][uid][0]
 
 
 def _bots_act(game: dict, rng: random.Random) -> None:
@@ -320,11 +338,11 @@ def start(game: dict, bot_level: str, rng: Optional[random.Random] = None) -> No
     fill_bots(game, bot_level)
     game["bot_level"] = bot_level
     game["status"] = "playing"
-    game["round"] = 1
+    game["round"], game["turn"] = 1, 1
     game["started_at"] = _now().isoformat()
     game["history"] = []
     game["last"] = None
-    _log(game, f"{len(players(game))} at the table. Round 1 of {plan(game)['rounds']}: reveal two cards.")
+    _log(game, f"{len(players(game))} at the table. Round 1 of {plan(game)['rounds']}, turn 1: reveal two cards.")
     _open(game, "reveal", REVEAL_SECONDS, rng)
 
 
@@ -333,9 +351,9 @@ def submit_reveal(game: dict, uid: str, cards: Sequence[int]) -> None:
     if game.get("status") != "playing" or game.get("phase") != "reveal":
         raise ValueError("It isn't time to reveal")
     if not me or me.get("status") != "active":
-        raise ValueError("You're not playing this round")
+        raise ValueError("You're not playing at this table")
     if uid in (game.get("reveals") or {}):
-        raise ValueError("You've already revealed this round")
+        raise ValueError("You've already revealed this turn")
     pick = sorted(set(int(c) for c in cards))
     allowed = available(me)
     if len(pick) != 2:
@@ -350,9 +368,9 @@ def submit_play(game: dict, uid: str, card: int) -> None:
     if game.get("status") != "playing" or game.get("phase") != "play":
         raise ValueError("It isn't time to play")
     if not me or me.get("status") != "active":
-        raise ValueError("You're not playing this round")
+        raise ValueError("You're not playing at this table")
     if uid in (game.get("plays") or {}):
-        raise ValueError("You've already played this round")
+        raise ValueError("You've already played this turn")
     if int(card) not in ((game.get("reveals") or {}).get(uid) or []):
         raise ValueError("Play one of the two cards you revealed")
     game.setdefault("plays", {})[uid] = int(card)
@@ -370,8 +388,8 @@ def _deadline_passed(game: dict, now: dt.datetime) -> bool:
 
 def ranking(game: dict) -> List[Tuple[int, dict]]:
     """Everyone, most points first, with their place. Equal points share a
-    place (1, 1, 3); within a place, more rounds won is listed first."""
-    rows = sorted(players(game), key=lambda p: (-int(p.get("score", 0)), -int(p.get("rounds_won", 0)),
+    place (1, 1, 3); within a place, more turns won is listed first."""
+    rows = sorted(players(game), key=lambda p: (-int(p.get("score", 0)), -int(p.get("turns_won", 0)),
                                                   p["username"].lower()))
     out: List[Tuple[int, dict]] = []
     for i, p in enumerate(rows):
@@ -384,8 +402,9 @@ def _humans_left(game: dict) -> bool:
     return any(not p.get("is_bot") for p in active(game))
 
 
-def resolve_round(game: dict, rng: random.Random) -> None:
-    rnd = int(game["round"])
+def resolve_turn(game: dict, rng: random.Random) -> None:
+    rnd, turn = int(game["round"]), int(game.get("turn") or 1)
+    where = f"Round {rnd}, turn {turn}"
     reveals, plays = game.get("reveals") or {}, game.get("plays") or {}
     table = active(game)
     played = [plays[p["user_id"]] for p in table]
@@ -400,25 +419,29 @@ def resolve_round(game: dict, rng: random.Random) -> None:
         kept = [c for c in reveals.get(p["user_id"]) or [] if c != card]
         p["hand"] = [c for c in p.get("hand") or [] if c != card]
         p["locked"] = kept[0] if kept else None
-        p["rounds_played"] = int(p.get("rounds_played", 0)) + 1
+        p["turns_played"] = int(p.get("turns_played", 0)) + 1
         if counts[card] > 1:
             p["cancelled"] = int(p.get("cancelled", 0)) + 1
     if winner:
         winner["score"] += win
-        winner["rounds_won"] = int(winner.get("rounds_won", 0)) + 1
+        winner["turns_won"] = int(winner.get("turns_won", 0)) + 1
         winner["points_total"] = int(winner.get("points_total", 0)) + win
         winner["best_win"] = max(int(winner.get("best_win", 0)), win)
-        _log(game, f"Round {rnd}: {winner['username']} wins with a lone {win} (+{win} points).")
+        _log(game, f"{where}: {winner['username']} wins with a lone {win} (+{win} points).")
     else:
-        _log(game, f"Round {rnd}: every number was matched, so nobody wins.")
+        _log(game, f"{where}: every number was matched, so nobody wins.")
 
-    last: Dict[str, Any] = {"round": rnd, "plays": dict(plays), "reveals": {k: list(v) for k, v in reveals.items()},
+    rules = plan(game)
+    round_over = turn >= rules["turns"]
+    last: Dict[str, Any] = {"round": rnd, "turn": turn, "round_over": round_over, "plays": dict(plays), "reveals": {k: list(v) for k, v in reveals.items()},
                             "winner": winner["user_id"] if winner else None, "value": win,
                             "cancelled": sorted(c for c, n in counts.items() if n > 1), "final": None}
-    game.setdefault("history", []).append({"round": rnd, "winner": last["winner"], "value": win,
+    game.setdefault("history", []).append({"round": rnd, "turn": turn, "winner": last["winner"], "value": win,
                                            "plays": dict(plays)})
 
-    if rnd >= plan(game)["rounds"]:
+    if round_over and rnd < rules["rounds"]:
+        _log(game, f"Round {rnd} is over: every card has been played.")
+    if round_over and rnd >= rules["rounds"]:
         order = ranking(game)
         last["final"] = [{"user_id": p["user_id"], "username": p["username"], "score": int(p.get("score", 0)),
                           "place": place} for place, p in order]
@@ -441,7 +464,7 @@ def advance(game: dict, now: Optional[dt.datetime] = None, rng: Optional[random.
     changed = _step(game, now, rng)
     if game.get("status") == "playing" and not _humans_left(game):
         _log(game, "Only bots are left at the table, so the remaining rounds were played out at once.")
-        for _ in range(plan(game)["rounds"] * 4):
+        for _ in range(plan(game)["rounds"] * plan(game)["turns"] * 4):
             if game.get("status") != "playing":
                 break
             _step(game, max(now, _parse(game.get("deadline")) or now) + dt.timedelta(seconds=1), rng)
@@ -464,16 +487,23 @@ def _step(game: dict, now: dt.datetime, rng: random.Random) -> bool:
             for p in active(game):
                 if p["user_id"] not in game["plays"]:
                     game["plays"][p["user_id"]] = rng.choice(game["reveals"][p["user_id"]])
-            resolve_round(game, rng)
+            resolve_turn(game, rng)
             game["phase"] = "result"
             game["deadline"] = (now + dt.timedelta(seconds=RESULT_SECONDS)).isoformat()
         elif phase == "result" and _deadline_passed(game, now):
-            if int(game["round"]) >= plan(game)["rounds"]:
-                game["status"] = "finished"
-                game["phase"] = "done"
-                game["finished_at"] = now.isoformat()
-                return True
-            game["round"] = int(game["round"]) + 1
+            rules = plan(game)
+            if int(game.get("turn") or 1) >= rules["turns"]:
+                if int(game["round"]) >= rules["rounds"]:
+                    game["status"] = "finished"
+                    game["phase"] = "done"
+                    game["finished_at"] = now.isoformat()
+                    return True
+                game["round"], game["turn"] = int(game["round"]) + 1, 1
+                for p in active(game):
+                    p["hand"], p["locked"] = list(CARDS), None
+                _log(game, f"Round {game['round']}: everyone has 1 to 8 again.")
+            else:
+                game["turn"] = int(game.get("turn") or 1) + 1
             _open(game, "reveal", REVEAL_SECONDS, rng, now)
         else:
             break
@@ -528,11 +558,12 @@ def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
         "game_id": game_id, "status": game.get("status"), "join_code": game.get("join_code", ""),
         "is_host": game.get("created_by") == uid or user.is_admin, "joined": me is not None,
         "me": uid, "seats": rules["seats"], "round": rnd, "rounds": rules["rounds"],
+        "turn": int(game.get("turn") or 0), "turns": rules["turns"],
         "min_seats": MIN_SEATS, "max_seats": MAX_SEATS,
         "phase": game.get("phase"), "seconds_left": _seconds_left(game), "phase_total": _phase_total(game),
         "bot_level": game.get("bot_level"), "bot_levels": list(BOT_LEVELS),
         "players": [_public_player(game, p, uid) for p in players(game)],
-        "history": [{"round": h["round"], "value": h.get("value"),
+        "history": [{"round": h["round"], "turn": h.get("turn"), "value": h.get("value"),
                      "winner": (player(game, h["winner"]) or {}).get("username") if h.get("winner") else None}
                     for h in game.get("history") or []],
         "log": (game.get("log") or [])[-14:],
@@ -545,14 +576,15 @@ def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
     if game.get("phase") in ("reveal", "play") and game.get("last"):
         # What just happened stays on screen through the next round.
         last = game["last"]
-        out["previous"] = {"round": last["round"], "value": last.get("value"),
+        out["previous"] = {"round": last["round"], "turn": last.get("turn"), "value": last.get("value"),
                            "winner": (player(game, last["winner"]) or {}).get("username") if last.get("winner") else None,
                            "cancelled": last.get("cancelled") or [],
                            "mine": (last.get("plays") or {}).get(uid)}
     if game.get("phase") in ("result", "done") and game.get("last"):
         last = game["last"]
         names = {p["user_id"]: p["username"] for p in players(game)}
-        out["result"] = {"round": last["round"], "value": last.get("value"),
+        out["result"] = {"round": last["round"], "turn": last.get("turn"), "round_over": last.get("round_over"),
+                         "value": last.get("value"),
                          "winner": names.get(last.get("winner")) if last.get("winner") else None,
                          "winner_id": last.get("winner"), "cancelled": last.get("cancelled") or [],
                          "final": last.get("final")}
@@ -565,7 +597,7 @@ def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
 def final_table(game: dict) -> List[Dict[str, Any]]:
     """The ranking by points, best first."""
     return [{"user_id": p["user_id"], "username": p["username"], "is_bot": bool(p.get("is_bot")),
-             "place": place, "points": int(p.get("score", 0)), "rounds_won": int(p.get("rounds_won", 0))}
+             "place": place, "points": int(p.get("score", 0)), "turns_won": int(p.get("turns_won", 0))}
             for place, p in ranking(game)]
 
 
@@ -597,7 +629,7 @@ async def _record_results(game: dict, game_id: str) -> None:
         if p.get("is_bot"):
             continue
         stats = {"place": place, "seats": seats, "points": int(p.get("score", 0)),
-                 "rounds_won": int(p.get("rounds_won", 0)), "rounds_played": int(p.get("rounds_played", 0)),
+                 "turns_won": int(p.get("turns_won", 0)), "turns_played": int(p.get("turns_played", 0)),
                  "cancelled": int(p.get("cancelled", 0)), "best_win": int(p.get("best_win", 0)),
                  "bot_level": game.get("bot_level")}
         coaching[p["user_id"]] = fb.analyse(MODE, stats)
@@ -676,7 +708,7 @@ async def create_game(req: Optional[SeatsRequest] = None, user: User = Depends(c
     game_id = str(uuid.uuid4())
     game = {
         "seats": _checked_seats((req or SeatsRequest()).seats),
-        "join_code": generate_join_code(), "status": "lobby", "phase": None, "round": 0,
+        "join_code": generate_join_code(), "status": "lobby", "phase": None, "round": 0, "turn": 0,
         "players": [new_player(str(user.id), user.username)],
         "reveals": {}, "plays": {}, "history": [], "last": None, "log": [],
         "created_by": str(user.id), "host_name": user.username,

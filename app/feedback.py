@@ -688,8 +688,8 @@ def _dark_pool(p: Dict[str, Any]) -> Dict[str, Any]:
 def _lone_bid(p: Dict[str, Any]) -> Dict[str, Any]:
     place = int(p.get("place") or 0)
     seats = int(p.get("seats") or 0)
-    played = int(p.get("rounds_played", 0)) or 1
-    won = int(p.get("rounds_won", 0))
+    played = int(p.get("turns_played", 0)) or 1
+    won = int(p.get("turns_won", 0))
     cancelled = int(p.get("cancelled", 0))
     points = int(p.get("points", 0))
 
@@ -704,20 +704,20 @@ def _lone_bid(p: Dict[str, Any]) -> Dict[str, Any]:
     stats = [
         {"label": "Place", "value": where},
         {"label": "Points", "value": str(points)},
-        {"label": "Rounds won", "value": f"{won} of {played}"},
+        {"label": "Turns won", "value": f"{won} of {played}"},
         {"label": "Cancelled", "value": str(cancelled)},
     ]
 
     notes: List[Note] = []
     if won and int(p.get("best_win", 0)) >= 5:
         notes.append({"kind": "win", "text":
-                      f"You won a round with a {int(p['best_win'])}. A high lone card is worth far more than "
+                      f"You won a turn with a {int(p['best_win'])}. A high lone card is worth far more than "
                       "a 1, and it wins whenever the low cards cancel each other out."})
     elif won:
         notes.append({"kind": "win", "text":
                       "You found the lone low card. Wins are worth their face value, so the same "
                       "read on a higher card pays more."})
-    if cancelled >= 2:
+    if cancelled >= max(3, played // 3):
         notes.append({"kind": "gap", "text":
                       f"Your card was matched and cancelled {cancelled} times. Before you play, count how many "
                       "others revealed each of your two numbers: a number shown by two or more people "

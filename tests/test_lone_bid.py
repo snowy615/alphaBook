@@ -2,8 +2,9 @@
 
 Pinned: who wins a round (duplicates cancel, lowest single wins), what a
 round costs (played card gone, the other locked for exactly one round),
-three rounds for every table size, the ranking by points (ties share a
-place, nobody eliminated), the clock, and that nobody sees another player's
+rounds of eight turns that end when every card is played (the last turns
+play themselves), three rounds for every table size, the ranking by points
+(ties share a place, nobody eliminated), the clock, and that nobody sees another player's
 pick before the phase closes.
 """
 
@@ -83,11 +84,11 @@ class TestRound:
         run_round(g, pairs, cards)
         u2 = lb.player(g, "u2")
         assert g["last"]["winner"] == "u2" and g["last"]["value"] == 2 and g["last"]["cancelled"] == [1]
-        assert u2["score"] == 2 and u2["rounds_won"] == 1
+        assert u2["score"] == 2 and u2["turns_won"] == 1
         assert 2 not in u2["hand"] and u2["locked"] == 4              # played gone, the other locked
         assert lb.player(g, "u0")["cancelled"] == 1
 
-    def test_a_locked_card_is_out_for_exactly_one_round(self):
+    def test_a_locked_card_is_out_for_exactly_one_turn(self):
         g = make_game()
         others = lambda game: {uid: lb.available(lb.player(game, uid))[:2] for uid in ids(game) if uid != "u0"}
         pairs = {"u0": [3, 7], **others(g)}
@@ -156,7 +157,7 @@ class TestRanking:
 
     def test_the_last_round_ends_the_game_with_a_ranking(self):
         g = make_game(4)
-        g["round"] = 3
+        g["round"], g["turn"] = 3, 8
         lb.player(g, "u2")["score"] = 4
         run_round(g, {"u0": [1, 2], "u1": [1, 3], "u2": [5, 6], "u3": [7, 8]},
                   {"u0": 1, "u1": 1, "u2": 5, "u3": 7})                  # 1s cancel, u2's 5 wins
@@ -179,7 +180,7 @@ class TestFullGame:
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
             lb.advance(g, now, rng)
-        assert len(g["history"]) == 3
+        assert len(g["history"]) == 24
         table = lb.final_table(g)
         assert [r["points"] for r in table] == sorted((r["points"] for r in table), reverse=True)
         assert sum(r["points"] for r in table) == sum(h["value"] or 0 for h in g["history"])
@@ -195,20 +196,65 @@ class TestFullGame:
             while g["status"] == "playing":
                 now += dt.timedelta(seconds=60)
                 lb.advance(g, now, rng)
-            assert g["status"] == "finished" and len(g["history"]) == 3
+            assert g["status"] == "finished" and len(g["history"]) == 24
 
     def test_a_table_of_bots_plays_straight_through(self):
         rng = random.Random(4)
         g = {"players": [], "status": "lobby"}
         lb.start(g, "noob", rng)
         lb.advance(g, lb._now(), rng)
-        assert g["status"] == "finished" and len(g["history"]) == 3
+        assert g["status"] == "finished" and len(g["history"]) == 24
+
+
+class TestRounds:
+    def test_a_round_uses_every_card_then_hands_come_back(self):
+        g = make_game(3)
+        rng, now, seen = random.Random(7), lb._now(), []
+        while g["round"] == 1:
+            if g["phase"] == "reveal":
+                for uid in ids(g):
+                    if uid not in g["reveals"]:
+                        lb.submit_reveal(g, uid, lb.available(lb.player(g, uid))[:2])
+            elif g["phase"] == "play":
+                for uid in ids(g):
+                    if uid not in g["plays"]:
+                        lb.submit_play(g, uid, g["reveals"][uid][0])
+            else:
+                seen.append(g["turn"])
+                now += dt.timedelta(seconds=60)
+            lb.advance(g, now=now, rng=rng)
+        assert sorted(set(seen)) == list(range(1, 9))
+        assert all(lb.player(g, uid)["turns_played"] == 8 for uid in ids(g))
+        assert (g["round"], g["turn"]) == (2, 1)
+        assert all(p["hand"] == list(lb.CARDS) and p["locked"] is None for p in lb.active(g))
+
+    def test_the_last_turns_of_a_round_play_themselves(self):
+        g = make_game(3)
+        for p in lb.active(g):
+            p["hand"], p["locked"] = [2, 6], 6                          # turn 7: only the 2 may be shown
+        g["turn"] = 7
+        lb._open(g, "reveal", lb.REVEAL_SECONDS, random.Random(0))
+        assert all(g["reveals"][uid] == [2] for uid in ids(g))
+        lb.advance(g, rng=random.Random(0))                            # straight through: no choice to make
+        assert g["phase"] == "result" and g["last"]["cancelled"] == [2]
+        next_round(g)                                                  # turn 8 plays itself too
+        assert (g["turn"], g["phase"]) == (8, "result") and all(p["hand"] == [] for p in lb.active(g))
+        assert g["last"]["plays"] == {uid: 6 for uid in ids(g)}
+
+    def test_two_cards_left_to_show_are_shown_but_you_still_choose_the_play(self):
+        g = make_game(3)
+        for p in lb.active(g):
+            p["hand"], p["locked"] = [1, 4, 7], 7
+        lb._open(g, "reveal", lb.REVEAL_SECONDS, random.Random(0))
+        assert all(g["reveals"][uid] == [1, 4] for uid in ids(g))
+        lb.advance(g, rng=random.Random(0))
+        assert g["phase"] == "play" and not g["plays"]
 
 
 class TestTableSize:
     def test_every_size_plays_three_rounds(self):
         for n in range(lb.MIN_SEATS, lb.MAX_SEATS + 1):
-            assert lb.plan_for(n) == {"seats": n, "rounds": 3}
+            assert lb.plan_for(n) == {"seats": n, "rounds": 3, "turns": 8}
 
     def test_a_four_seat_game(self):
         rng = random.Random(2)
@@ -219,7 +265,7 @@ class TestTableSize:
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
             lb.advance(g, now, rng)
-        assert len(g["history"]) == 3 and len(lb.final_table(g)) == 4
+        assert len(g["history"]) == 24 and len(lb.final_table(g)) == 4
 
     def test_old_tables_without_a_size_play_as_seven(self):
         assert lb.plan({})["seats"] == 7
@@ -234,6 +280,6 @@ class TestTableSize:
 class TestFeedback:
     def test_coaching_for_each_place(self):
         for place in (1, 2, 4):
-            out = feedback.analyse("lone_bid", {"place": place, "seats": 4, "points": 7, "rounds_won": 2,
-                                                "rounds_played": 3, "cancelled": 2, "best_win": 5})
+            out = feedback.analyse("lone_bid", {"place": place, "seats": 4, "points": 7, "turns_won": 6,
+                                                "turns_played": 24, "cancelled": 9, "best_win": 5})
             assert out["headline"] and out["stats"] and out["notes"]
