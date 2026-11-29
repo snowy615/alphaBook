@@ -2,7 +2,7 @@
 Lone Bid — the lowest number nobody else played wins.
 =====================================================
 
-Three to seven seats (four by default), cards numbered 1 to 8.
+Three to seven seats (four by default), cards numbered 1 to 8, three rounds.
 
 Each round:
 
@@ -11,22 +11,15 @@ Each round:
 2. **Play one.** Having seen every pair, everyone secretly plays one of their
    two.
 3. **Resolve.** Every number played more than once cancels out. The lowest
-   number left wins: its player scores its face value and a token. The card
-   you played is gone for the rest of the set; the one you showed but kept is
+   number left wins: its player scores its face value in points. The card you
+   played is gone for the rest of the game; the one you showed but kept is
    locked for the next round.
 
-Every 3 rounds the top scorer survives and leaves the table, and everyone left
-drops back to zero points but keeps their tokens (ties on points go to whoever
-has more tokens), until three are left. They play a 6-round final on a fresh
-hand: the top scorer wins the prize, second survives, third is eliminated.
-Hands also come back in full every 6 rounds before the final. Seven seats is
-the full version: checkpoints after 3, 6, 9 and 12, 18 rounds (see plan_for).
-Only your own remaining cards are sent to you.
+After three rounds the most points wins, and everyone is ranked by points.
+Equal points share a place. Nobody is eliminated.
 
-House readings, where the rules leave room (shown on the rules page):
+House readings, where the rules leave room:
 
-* A tie on points *and* tokens is settled by a random draw.
-* A locked card is cleared when hands are reset, so each set starts clean.
 * Anyone who hasn't chosen when the clock runs out gets a random legal choice.
 
 Every round's choices are secret until the phase closes, so the server holds
@@ -71,47 +64,28 @@ COLLECTION = "lone_bid_games"
 MODE = "lone_bid"
 
 # ── Rules ────────────────────────────────────────────────────────────────────
-# The table size sets the length. Every 3 rounds the top scorer survives and
-# leaves, until three are left; those three play a 6-round final on a fresh
-# hand. Hands also come back every 6 rounds before that, so nobody runs out.
-# Seven seats is the full version: checkpoints after 3, 6, 9 and 12, resets
-# after 6 and 12, 18 rounds. Four seats (the default): one checkpoint, 9 rounds.
 CARDS = tuple(range(1, 9))
+ROUNDS = 3
 DEFAULT_SEATS = 4
 MIN_SEATS, MAX_SEATS = 3, 7
-STAGE_ROUNDS = 3                       # rounds between checkpoints
-FINAL_ROUNDS = 6
-FINALISTS = 3
 OLD_TABLE_SEATS = 7                    # tables made before seats were a choice
 
 
 def plan_for(seats: int) -> Dict[str, Any]:
-    """Rounds, checkpoints and hand resets for a table of ``seats``."""
-    seats = max(MIN_SEATS, min(MAX_SEATS, int(seats)))
-    before_final = STAGE_ROUNDS * (seats - FINALISTS)
-    checkpoints = list(range(STAGE_ROUNDS, before_final + 1, STAGE_ROUNDS))
-    resets = sorted(set(range(6, before_final, 6)) | ({before_final} if before_final else set()))
-    return {"seats": seats, "rounds": before_final + FINAL_ROUNDS, "checkpoints": checkpoints,
-            "resets": resets, "final_from": before_final + 1}
+    """The table size and length. Every size plays the same three rounds."""
+    return {"seats": max(MIN_SEATS, min(MAX_SEATS, int(seats))), "rounds": ROUNDS}
 
 
 def plan(game: dict) -> Dict[str, Any]:
     return plan_for(game.get("seats") or OLD_TABLE_SEATS)
 
+
 REVEAL_SECONDS = 40
 PLAY_SECONDS = 25
 RESULT_SECONDS = 7
-CHECKPOINT_SECONDS = 11
 
 BOT_LEVELS = ("noob", "normal", "good", "cracked")
 BOT_NAMES = ("Ada", "Boris", "Cleo", "Dmitri", "Esme", "Felix", "Gia")
-TOKEN_WEIGHT = 1.5                     # what a bot thinks a token is worth, in points
-
-# Final standing → leaderboard value. Second in the final survives just as a
-# checkpoint survivor does, so they count the same.
-OUTCOME_VALUE = {"winner": 3, "survived": 2, "runner_up": 2, "eliminated": 0}
-OUTCOME_LABEL = {"winner": "Won the prize", "survived": "Survived", "runner_up": "Survived the final",
-                 "eliminated": "Eliminated"}
 
 
 def generate_join_code() -> str:
@@ -130,16 +104,12 @@ def _parse(ts: Any) -> Optional[dt.datetime]:
     return ts if ts.tzinfo else ts.replace(tzinfo=dt.timezone.utc)
 
 
-def next_checkpoint(game: dict, round_no: int) -> Optional[int]:
-    return next((c for c in plan(game)["checkpoints"] if c >= round_no), None)
-
-
 # ── Players ──────────────────────────────────────────────────────────────────
 
 def new_player(uid: str, username: str, bot_skill: Optional[str] = None) -> Dict[str, Any]:
     p = {"user_id": uid, "username": username, "is_bot": bot_skill is not None,
-         "hand": list(CARDS), "locked": None, "score": 0, "tokens": 0, "status": "active",
-         "out_round": None, "rounds_played": 0, "rounds_won": 0, "points_total": 0,
+         "hand": list(CARDS), "locked": None, "score": 0, "status": "active",
+         "rounds_played": 0, "rounds_won": 0, "points_total": 0,
          "cancelled": 0, "best_win": 0}
     if bot_skill is not None:
         p["bot_skill"] = bot_skill
@@ -215,7 +185,7 @@ def win_chances(others: Sequence[Sequence[Tuple[int, float]]]) -> Dict[int, floa
 
 
 def _utility(card: int, chance: float) -> float:
-    return chance * (card + TOKEN_WEIGHT)
+    return chance * card                   # expected points
 
 
 # ── House bots ───────────────────────────────────────────────────────────────
@@ -398,19 +368,16 @@ def _deadline_passed(game: dict, now: dt.datetime) -> bool:
     return deadline is not None and now >= deadline
 
 
-def _standings(group: List[dict], rng: random.Random) -> Tuple[List[dict], bool]:
-    """Best first: points, then tokens, then a draw. Says whether a draw was needed."""
-    keyed = [(p["score"], p["tokens"], rng.random(), p) for p in group]
-    keyed.sort(key=lambda k: (-k[0], -k[1], k[2]))
-    drawn = len(keyed) > 1 and (keyed[0][0], keyed[0][1]) == (keyed[1][0], keyed[1][1])
-    return [k[3] for k in keyed], drawn
-
-
-def decided_by(ahead: dict, behind: dict) -> str:
-    """What put ``ahead`` in front: "points", "tokens" or a "draw"."""
-    if ahead["score"] != behind["score"]:
-        return "points"
-    return "tokens" if ahead["tokens"] != behind["tokens"] else "draw"
+def ranking(game: dict) -> List[Tuple[int, dict]]:
+    """Everyone, most points first, with their place. Equal points share a
+    place (1, 1, 3); within a place, more rounds won is listed first."""
+    rows = sorted(players(game), key=lambda p: (-int(p.get("score", 0)), -int(p.get("rounds_won", 0)),
+                                                  p["username"].lower()))
+    out: List[Tuple[int, dict]] = []
+    for i, p in enumerate(rows):
+        place = out[-1][0] if out and int(out[-1][1].get("score", 0)) == int(p.get("score", 0)) else i + 1
+        out.append((place, p))
+    return out
 
 
 def _humans_left(game: dict) -> bool:
@@ -419,7 +386,6 @@ def _humans_left(game: dict) -> bool:
 
 def resolve_round(game: dict, rng: random.Random) -> None:
     rnd = int(game["round"])
-    rules = plan(game)
     reveals, plays = game.get("reveals") or {}, game.get("plays") or {}
     table = active(game)
     played = [plays[p["user_id"]] for p in table]
@@ -439,55 +405,26 @@ def resolve_round(game: dict, rng: random.Random) -> None:
             p["cancelled"] = int(p.get("cancelled", 0)) + 1
     if winner:
         winner["score"] += win
-        winner["tokens"] += 1
         winner["rounds_won"] = int(winner.get("rounds_won", 0)) + 1
         winner["points_total"] = int(winner.get("points_total", 0)) + win
         winner["best_win"] = max(int(winner.get("best_win", 0)), win)
-        _log(game, f"Round {rnd}: {winner['username']} wins with a lone {win} (+{win} and a token).")
+        _log(game, f"Round {rnd}: {winner['username']} wins with a lone {win} (+{win} points).")
     else:
         _log(game, f"Round {rnd}: every number was matched, so nobody wins.")
 
     last: Dict[str, Any] = {"round": rnd, "plays": dict(plays), "reveals": {k: list(v) for k, v in reveals.items()},
                             "winner": winner["user_id"] if winner else None, "value": win,
-                            "cancelled": sorted(c for c, n in counts.items() if n > 1),
-                            "checkpoint": None, "reset": rnd in rules["resets"], "final": None}
+                            "cancelled": sorted(c for c, n in counts.items() if n > 1), "final": None}
     game.setdefault("history", []).append({"round": rnd, "winner": last["winner"], "value": win,
                                            "plays": dict(plays)})
 
-    if rnd in rules["checkpoints"]:
-        order, drawn = _standings(table, rng)
-        top = order[0]
-        top["status"], top["out_round"] = "survived", rnd
-        how = decided_by(order[0], order[1]) if len(order) > 1 else "points"
-        last["checkpoint"] = {"user_id": top["user_id"], "username": top["username"], "score": top["score"],
-                              "tokens": top["tokens"], "draw": drawn, "decided_by": how}
-        game["history"][-1]["survivor"] = top["user_id"]
-        why = {"tokens": " (level on points, ahead on tokens)",
-               "draw": " (level on points and tokens, settled by a draw)"}.get(how, "")
-        _log(game, f"Checkpoint after round {rnd}: {top['username']} survives with {top['score']} points{why}. "
-                   "Everyone else goes back to zero points and keeps their tokens.")
-        for p in active(game):
-            p["score"] = 0
-
-    if rnd in rules["resets"]:
-        for p in active(game):
-            p["hand"], p["locked"] = list(CARDS), None
-        _log(game, "Hands reset: everyone has 1 to 8 again.")
-
-    if rnd == rules["rounds"]:
-        order, drawn = _standings(active(game), rng)
-        for i, p in enumerate(order):
-            p["out_round"] = rnd
-            p["status"] = "winner" if i == 0 else ("eliminated" if i == len(order) - 1 else "runner_up")
-        last["final"] = [{"user_id": p["user_id"], "username": p["username"], "score": p["score"],
-                          "tokens": p["tokens"], "status": p["status"]} for p in order]
-        if len(order) > 1:
-            last["final_decided"] = {"prize": decided_by(order[0], order[1]),
-                                     "elimination": decided_by(order[-2], order[-1])}
-        if order:
-            _log(game, f"Final: {order[0]['username']} wins the prize"
-                       + (f", {order[1]['username']} survives" if len(order) > 2 else "")
-                       + (f", {order[-1]['username']} is eliminated." if len(order) > 1 else "."))
+    if rnd >= plan(game)["rounds"]:
+        order = ranking(game)
+        last["final"] = [{"user_id": p["user_id"], "username": p["username"], "score": int(p.get("score", 0)),
+                          "place": place} for place, p in order]
+        top = [p["username"] for place, p in order if place == 1]
+        _log(game, f"Game over: {' and '.join(top)} {'win' if len(top) > 1 else 'wins'} "
+                   f"with {int(order[0][1].get('score', 0))} points.")
 
     game["last"] = last
 
@@ -496,9 +433,7 @@ def advance(game: dict, now: Optional[dt.datetime] = None, rng: Optional[random.
     """Move the table on as far as the clock and the choices allow. Returns
     whether anything changed (and so needs saving).
 
-    Once every human has survived (or there never were any), the bots play the
-    remaining rounds out straight away: otherwise a table whose last human
-    closed the tab would never finish, and nobody's result would be recorded."""
+    A table of bots only plays its rounds out straight away."""
     if game.get("status") != "playing":
         return False
     rng = rng or random.Random()
@@ -530,9 +465,8 @@ def _step(game: dict, now: dt.datetime, rng: random.Random) -> bool:
                 if p["user_id"] not in game["plays"]:
                     game["plays"][p["user_id"]] = rng.choice(game["reveals"][p["user_id"]])
             resolve_round(game, rng)
-            big = bool((game.get("last") or {}).get("checkpoint") or (game.get("last") or {}).get("final"))
             game["phase"] = "result"
-            game["deadline"] = (now + dt.timedelta(seconds=CHECKPOINT_SECONDS if big else RESULT_SECONDS)).isoformat()
+            game["deadline"] = (now + dt.timedelta(seconds=RESULT_SECONDS)).isoformat()
         elif phase == "result" and _deadline_passed(game, now):
             if int(game["round"]) >= plan(game)["rounds"]:
                 game["status"] = "finished"
@@ -561,16 +495,14 @@ def _phase_total(game: dict) -> int:
         return REVEAL_SECONDS
     if phase == "play":
         return PLAY_SECONDS
-    last = game.get("last") or {}
-    return CHECKPOINT_SECONDS if (last.get("checkpoint") or last.get("final")) else RESULT_SECONDS
+    return RESULT_SECONDS
 
 
 def _public_player(game: dict, p: dict, viewer: str) -> Dict[str, Any]:
     phase = game.get("phase")
     uid = p["user_id"]
     row = {"user_id": uid, "username": p["username"], "is_bot": bool(p.get("is_bot")),
-           "is_me": uid == viewer, "score": int(p.get("score", 0)), "tokens": int(p.get("tokens", 0)),
-           "status": p.get("status"), "out_round": p.get("out_round")}
+           "is_me": uid == viewer, "score": int(p.get("score", 0)), "status": p.get("status")}
     if uid == viewer:          # what's left in a hand is yours alone to see
         row["hand"], row["locked"] = sorted(p.get("hand") or []), p.get("locked")
     if p.get("status") == "active" and phase in ("reveal", "play"):
@@ -596,17 +528,12 @@ def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
         "game_id": game_id, "status": game.get("status"), "join_code": game.get("join_code", ""),
         "is_host": game.get("created_by") == uid or user.is_admin, "joined": me is not None,
         "me": uid, "seats": rules["seats"], "round": rnd, "rounds": rules["rounds"],
-        "min_seats": MIN_SEATS, "max_seats": MAX_SEATS, "final_from": rules["final_from"],
+        "min_seats": MIN_SEATS, "max_seats": MAX_SEATS,
         "phase": game.get("phase"), "seconds_left": _seconds_left(game), "phase_total": _phase_total(game),
-        "is_checkpoint_round": rnd in rules["checkpoints"], "is_reset_round": rnd in rules["resets"],
-        "checkpoints": rules["checkpoints"], "resets": rules["resets"],
-        "next_checkpoint": next_checkpoint(game, max(rnd, 1)),
-        "final_stage": rnd >= rules["final_from"],
         "bot_level": game.get("bot_level"), "bot_levels": list(BOT_LEVELS),
         "players": [_public_player(game, p, uid) for p in players(game)],
         "history": [{"round": h["round"], "value": h.get("value"),
-                     "winner": (player(game, h["winner"]) or {}).get("username") if h.get("winner") else None,
-                     "survivor": (player(game, h["survivor"]) or {}).get("username") if h.get("survivor") else None}
+                     "winner": (player(game, h["winner"]) or {}).get("username") if h.get("winner") else None}
                     for h in game.get("history") or []],
         "log": (game.get("log") or [])[-14:],
         "host_name": game.get("host_name", ""),
@@ -628,8 +555,7 @@ def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
         out["result"] = {"round": last["round"], "value": last.get("value"),
                          "winner": names.get(last.get("winner")) if last.get("winner") else None,
                          "winner_id": last.get("winner"), "cancelled": last.get("cancelled") or [],
-                         "checkpoint": last.get("checkpoint"), "reset": last.get("reset"),
-                         "final": last.get("final"), "final_decided": last.get("final_decided")}
+                         "final": last.get("final")}
     if game.get("status") == "finished":
         out["results"] = final_table(game)
         out["feedback"] = (game.get("feedback") or {}).get(uid)
@@ -637,16 +563,10 @@ def state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
 
 
 def final_table(game: dict) -> List[Dict[str, Any]]:
-    """Everyone, best outcome first: the prize, then survivors (earliest
-    checkpoint first, then the final's second place), then eliminated."""
-    order = {"winner": 0, "survived": 1, "runner_up": 2, "eliminated": 3}
-    rows = sorted(players(game), key=lambda p: (order.get(p.get("status"), 4), p.get("out_round") or 99,
-                                                  -int(p.get("tokens", 0))))
+    """The ranking by points, best first."""
     return [{"user_id": p["user_id"], "username": p["username"], "is_bot": bool(p.get("is_bot")),
-             "status": p.get("status"), "label": OUTCOME_LABEL.get(p.get("status"), ""),
-             "out_round": p.get("out_round"), "tokens": int(p.get("tokens", 0)),
-             "rounds_won": int(p.get("rounds_won", 0)), "points_total": int(p.get("points_total", 0))}
-            for p in rows]
+             "place": place, "points": int(p.get("score", 0)), "rounds_won": int(p.get("rounds_won", 0))}
+            for place, p in ranking(game)]
 
 
 # ── Persistence ──────────────────────────────────────────────────────────────
@@ -667,26 +587,25 @@ async def _load(game_id: str) -> Tuple[Any, dict]:
 
 
 async def _record_results(game: dict, game_id: str) -> None:
-    """Rate everyone on how far they got, and coach the humans."""
+    """Record everyone's points, rate the table, and coach the humans."""
     if game.get("scored"):
         return
     game["scored"] = True
     coaching: Dict[str, Any] = {}
-    for p in players(game):
+    seats = len(players(game))
+    for place, p in ranking(game):
         if p.get("is_bot"):
             continue
-        stats = {"outcome": p.get("status"), "out_round": p.get("out_round"), "tokens": int(p.get("tokens", 0)),
+        stats = {"place": place, "seats": seats, "points": int(p.get("score", 0)),
                  "rounds_won": int(p.get("rounds_won", 0)), "rounds_played": int(p.get("rounds_played", 0)),
-                 "points_total": int(p.get("points_total", 0)), "cancelled": int(p.get("cancelled", 0)),
-                 "best_win": int(p.get("best_win", 0)), "bot_level": game.get("bot_level"),
-                 "seats": plan(game)["seats"]}
+                 "cancelled": int(p.get("cancelled", 0)), "best_win": int(p.get("best_win", 0)),
+                 "bot_level": game.get("bot_level")}
         coaching[p["user_id"]] = fb.analyse(MODE, stats)
-        await scores.record_result(MODE, p["user_id"], p["username"], OUTCOME_VALUE.get(p.get("status"), 0),
+        await scores.record_result(MODE, p["user_id"], p["username"], int(p.get("score", 0)),
                                    game_id=game_id, detail=stats, feedback=coaching[p["user_id"]])
     rows = []
     for p in players(game):
-        row = {"user_id": p["user_id"], "username": p["username"],
-               "value": OUTCOME_VALUE.get(p.get("status"), 0) * 100 + int(p.get("tokens", 0))}
+        row = {"user_id": p["user_id"], "username": p["username"], "value": int(p.get("score", 0))}
         if p.get("is_bot"):
             row["bot_skill"] = p.get("bot_skill") or "normal"
         rows.append(row)

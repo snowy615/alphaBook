@@ -108,8 +108,8 @@
         icon: ICON.cards,
         name: "Lone Bid",
         blurb: "Cards 1 to 8: show two, play one, and the lowest number nobody else played wins. " +
-               "Only the top scorer survives each checkpoint. Bots fill empty seats.",
-        chips: ["7 players", "Game theory", "18 rounds"],
+               "Most points after three rounds wins. Bots fill empty seats.",
+        chips: ["3–7 players", "Game theory", "3 rounds"],
         href: "/lone-bid",
         mode: "lone_bid",
       },

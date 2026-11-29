@@ -9143,7 +9143,6 @@ body.tut-locked {
 .lbd-scroll { overflow-x: auto; }
 .lbd-table td, .lbd-table th { vertical-align: middle; white-space: nowrap; }
 .lbd-table tr.is-me td { background: var(--brand-wash); }
-.lbd-table tr.is-off td { opacity: .6; }
 .lbd-table tr.is-winner td { box-shadow: inset 0 -2px 0 var(--green); }
 .lbd-name { font-weight: 600; }
 .lbd-num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -9167,9 +9166,6 @@ body.tut-locked {
 .lbd-badge { font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; padding: 1px 5px;
   margin-left: 4px; border: 1px solid var(--border-strong); color: var(--muted); }
 .lbd-b-ready { color: var(--green); border-color: var(--green); }
-.lbd-b-safe { color: var(--brand); border-color: var(--brand); }
-.lbd-b-prize { color: #e0b33a; border-color: #e0b33a; }
-.lbd-b-out { color: var(--red); border-color: var(--red); }
 
 .lbd-hist { list-style: none; margin: 0; padding: 0; font-size: 13px; max-height: 360px; overflow-y: auto; }
 .lbd-hist li { padding: 4px 0; border-bottom: 1px solid var(--border); }
@@ -9187,7 +9183,6 @@ body.tut-locked {
   .lbd-card { width: 40px; height: 56px; font-size: 20px; }
   .lbd-head { padding: 12px 14px; }
 }
-.lbd-hist-cp { font-size: 12px; font-weight: 700; color: var(--brand); margin-top: 2px; }
 
 /* Lone Bid: round header with steps and a countdown bar */
 .lbd-head { flex-wrap: nowrap; align-items: flex-start; }
@@ -9246,7 +9241,6 @@ body.tut-locked {
   .lbd-steps { gap: 4px; flex-wrap: nowrap; }
   .lbd-steps li { font-size: 9.5px; padding: 2px 5px; letter-spacing: .02em; white-space: nowrap; }
 }
-.lbd-place { opacity: .85; }
 
 /* Lone Bid: aligned columns, your own cards, explanations */
 .lbd-table { width: 100%; }
@@ -9256,8 +9250,6 @@ body.tut-locked {
   padding: 8px 2px 0; }
 .lbd-mycards .lbd-mini { width: 18px; font-size: 12px; }
 .lbd-mycards-note { font-size: 12px; }
-.lbd-explain { font-size: 12.5px; color: var(--muted); margin: 10px 12px 0; line-height: 1.5; }
-.lbd-explain strong { color: var(--text); }
 .lbd-plan { margin: 6px 0 0; font-size: 13px; }
 @media (max-width: 600px) {
   .lbd-table th.lbd-num, .lbd-table td.lbd-num { width: 44px; }
@@ -9271,9 +9263,9 @@ body.tut-locked {
 .lbd-rank:last-child { border-bottom: 0; }
 .lbd-rank.is-me { background: var(--brand-wash); padding-left: 10px; padding-right: 10px; }
 .lbd-rank-n { flex: none; width: 26px; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--muted); }
-.lbd-rank:first-child .lbd-rank-n { color: #e0b33a; }
+.lbd-rank.is-first .lbd-rank-n { color: #e0b33a; }
+.lbd-rank-pts { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
 .lbd-rank-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
-.lbd-rank .lbd-badge { flex: none; margin-left: 0; }
 .lbd-over-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
 
 /* Lone Bid: the short rules */

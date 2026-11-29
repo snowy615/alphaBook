@@ -42,12 +42,6 @@
   }
 
   const CARDS = [1, 2, 3, 4, 5, 6, 7, 8];
-  const STATUS = {
-    survived: ["lbd-b-safe", "survived"],
-    winner: ["lbd-b-prize", "won the prize"],
-    runner_up: ["lbd-b-safe", "survived the final"],
-    eliminated: ["lbd-b-out", "eliminated"],
-  };
   const LEVEL_HINT = {
     noob: "plays at random",
     normal: "sensible, a little noisy",
@@ -126,10 +120,6 @@
     }
 
     function badge(p) {
-      if (STATUS[p.status]) {
-        const [cls, text] = STATUS[p.status];
-        return `<span class="lbd-badge ${cls}">${text}${p.status === "survived" && p.out_round ? ` · R${p.out_round}` : ""}</span>`;
-      }
       if (p.ready === true) return '<span class="lbd-badge lbd-b-ready">ready</span>';
       if (p.ready === false) return '<span class="lbd-badge lbd-b-wait">choosing</span>';
       return "";
@@ -147,25 +137,13 @@
     }
 
     function tableRows() {
-      const live = state.players.filter((p) => p.status === "active");
-      const done = state.players.filter((p) => p.status !== "active");
-      const rows = [...live.sort((a, b) => b.score - a.score || b.tokens - a.tokens), ...done];
-      // In the final, where each player would finish if it ended now.
-      const PLACE = [["lbd-b-prize", "1st · prize"], ["lbd-b-safe", "2nd · safe"], ["lbd-b-out", "3rd · eliminated"]];
-      const place = (p) => {
-        if (!state.final_stage || p.status !== "active" || live.length !== 3) return "";
-        const [cls, text] = PLACE[live.indexOf(p)] || [];
-        return cls ? `<span class="lbd-badge lbd-place ${cls}">${text}</span>` : "";
-      };
-      return rows.map((p) => {
-        return `
-        <tr class="${p.is_me ? "is-me" : ""}${p.status !== "active" ? " is-off" : ""}${state.result && state.result.winner_id === p.user_id ? " is-winner" : ""}">
-          <td class="lbd-name">${name(p)} ${badge(p)} ${place(p)}</td>
-          <td class="lbd-num">${p.status === "active" ? p.score : "—"}</td>
-          <td class="lbd-num">${p.tokens}</td>
+      const rows = state.players.slice().sort((a, b) => b.score - a.score);
+      return rows.map((p) => `
+        <tr class="${p.is_me ? "is-me" : ""}${state.result && state.result.winner_id === p.user_id ? " is-winner" : ""}">
+          <td class="lbd-name">${name(p)} ${badge(p)}</td>
+          <td class="lbd-num">${p.score}</td>
           <td class="lbd-pair">${pairCell(p)}</td>
-        </tr>`;
-      }).join("");
+        </tr>`).join("");
     }
 
     function header() {
@@ -173,17 +151,15 @@
       const left = state.seconds_left, total = state.phase_total || 1;
       const pct = Math.max(0, Math.min(100, (left / total) * 100));
       const urgent = state.phase !== "result" && left <= 10;
-      let cp;
-      if (state.final_stage) cp = `The final (rounds ${state.final_from}–${state.rounds}): the top scorer wins the prize and last place is eliminated.`;
-      else if (state.is_checkpoint_round) cp = "Checkpoint round: after this round the top scorer survives and leaves.";
-      else cp = `Next checkpoint after round ${state.next_checkpoint}: the top scorer then survives and leaves.`;
-      const live = state.players.filter((p) => p.status === "active");
-      const top = live.slice().sort((a, b) => b.score - a.score || b.tokens - a.tokens)[0];
-      const leader = top && top.score > 0 ? ` Leading: <strong>${esc(top.username)}</strong> on ${top.score}.` : "";
+      const lastRound = state.round >= state.rounds;
+      const cp = lastRound ? "Last round: most points after this wins." : `Most points after round ${state.rounds} wins.`;
+      const best = Math.max(0, ...state.players.map((p) => p.score));
+      const leaders = state.players.filter((p) => p.score === best);
+      const leader = best > 0 ? ` Leading: <strong>${leaders.map((p) => esc(p.username)).join(", ")}</strong> on ${best}.` : "";
       return `<div class="lbd-head card">
         <div class="lbd-head-main">
           <div class="lbd-round">Round ${state.round} <span>of ${state.rounds} · ${state.seats} seats</span></div>
-          <div class="lbd-cp${state.is_checkpoint_round || state.final_stage ? " is-hot" : ""}">${cp}${leader}</div>
+          <div class="lbd-cp${lastRound ? " is-hot" : ""}">${cp}${leader}</div>
           <ol class="lbd-steps">${steps.map(([k, label], i) =>
             `<li class="${state.phase === k ? "is-on" : ""}">${i + 1} · ${label}</li>`).join("")}</ol>
         </div>
@@ -192,29 +168,20 @@
       </div>`;
     }
 
-    const SETTLED = { tokens: " (level on points, ahead on tokens)", draw: " (level on points and tokens, settled by a draw)" };
-
     function resultPanel() {
       const r = state.result;
       if (!r) return "";
       const head = r.winner
-        ? `<strong>${esc(r.winner)}</strong> wins round ${r.round} with a lone <strong>${r.value}</strong> (+${r.value} and a token).`
+        ? `<strong>${esc(r.winner)}</strong> wins round ${r.round} with a lone <strong>${r.value}</strong> (+${r.value} points).`
         : `Round ${r.round}: every number was matched, so nobody wins.`;
       const extra = [];
       if (r.cancelled.length) extra.push(`Cancelled: ${r.cancelled.join(", ")}.`);
       let banner = "";
-      if (r.checkpoint) {
-        banner = `<div class="lbd-banner">Checkpoint: <strong>${esc(r.checkpoint.username)}</strong> survives with
-          ${r.checkpoint.score} points and ${r.checkpoint.tokens} token${r.checkpoint.tokens === 1 ? "" : "s"}${SETTLED[r.checkpoint.decided_by] || (r.checkpoint.draw ? SETTLED.draw : "")}.
-          Everyone else goes back to zero points and keeps their tokens.</div>`;
+      if (r.final && r.final.length) {
+        const top = r.final.filter((f) => f.place === 1);
+        banner = `<div class="lbd-banner">Game over: <strong>${top.map((f) => esc(f.username)).join(" and ")}</strong>
+          ${top.length > 1 ? "share the win" : "wins"} with ${top[0].score} point${top[0].score === 1 ? "" : "s"}.</div>`;
       }
-      if (r.final) {
-        const d = r.final_decided || {};
-        const last = r.final[r.final.length - 1];
-        banner = `<div class="lbd-banner">The final is over: <strong>${esc(r.final[0].username)}</strong> wins the prize${SETTLED[d.prize] || ""}${r.final.length > 2 ? `, ${esc(r.final[1].username)} survives` : ""}, and
-          <strong>${esc(last.username)}</strong> is eliminated${SETTLED[d.elimination] || ""}.</div>`;
-      }
-      if (r.reset) extra.push("Hands reset: everyone has 1 to 8 again.");
       const me = state.players.find((p) => p.is_me);
       let mine = "";
       if (me && me.played) {
@@ -258,15 +225,7 @@
       const my = state.my;
       if (!my) return '<div class="lbd-action msp-muted">You\'re watching this table.</div>';
       if (state.phase === "result") return "";
-      if (my.status !== "active") {
-        const OUT = {
-          survived: "You survived the checkpoint and are safe.",
-          winner: "You won the prize.",
-          runner_up: "You survived the final.",
-          eliminated: "You've been eliminated.",
-        };
-        return `<div class="lbd-action">${OUT[my.status] || "You're out of this game."} You can keep watching.</div>`;
-      }
+      if (my.status !== "active") return '<div class="lbd-action msp-muted">You\'re watching this table.</div>';
       const key = `${state.round}-${state.phase}`;
       if (key !== pickKey) {
         pickKey = key;
@@ -329,9 +288,7 @@
             <label class="msp-label" for="seatCount">Seats</label>
             <select id="seatCount" class="msp-input">${Array.from({ length: state.max_seats - state.min_seats + 1 }, (_, i) => state.min_seats + i)
               .map((n) => `<option value="${n}"${n === state.seats ? " selected" : ""}${n < state.players.length ? " disabled" : ""}>${n} seats</option>`).join("")}</select>
-            <p class="msp-muted lbd-plan">${state.rounds} rounds. ${state.checkpoints.length
-              ? `${state.checkpoints.length > 1 ? `Checkpoints after rounds ${state.checkpoints.join(", ")}` : `A checkpoint after round ${state.checkpoints[0]}`}, then a 6-round final for the last three.`
-              : "Just the 6-round final: three players from the start."}</p>
+            <p class="msp-muted lbd-plan">${state.rounds} rounds. Most points wins.</p>
             <label class="msp-label" for="botLevel" style="margin-top:10px;">Bots for the empty seats</label>
             <select id="botLevel" class="msp-input">${state.bot_levels.map((l) => `<option value="${l}"${l === botLevel ? " selected" : ""}>${l}: ${LEVEL_HINT[l]}</option>`).join("")}</select>
             <button class="btn primary" id="startBtn" style="margin-top:10px;">${empty ? `Start with ${empty} bot${empty === 1 ? "" : "s"}` : "Start"}</button>
@@ -347,18 +304,17 @@
       return `<div class="head"><h3>How to win a round</h3></div><div class="msp-panel-body"><ol class="lbd-howto">
         <li>Pick two cards to show. Everyone's pairs appear at once.</li>
         <li>Play one of your two. The other can't be shown next round.</li>
-        <li>Numbers played twice or more cancel. The <strong>lowest number left</strong> wins its value in points, plus a token.</li>
-        <li>Every 3 rounds the top scorer survives and leaves, until three are left for a 6-round final.
-          Points then reset; tokens stay and break ties.</li>
+        <li>Numbers played twice or more cancel. The <strong>lowest number left</strong> wins its value in points.</li>
+        <li>After ${state.rounds} rounds, most points wins.</li>
       </ol></div>`;
     }
 
     function finished() {
-      const rows = (state.results || []).map((r, i) => `
-        <li class="lbd-rank${r.user_id === state.me ? " is-me" : ""}">
-          <span class="lbd-rank-n">${i + 1}</span>
+      const rows = (state.results || []).map((r) => `
+        <li class="lbd-rank${r.user_id === state.me ? " is-me" : ""}${r.place === 1 ? " is-first" : ""}">
+          <span class="lbd-rank-n">${r.place}</span>
           <span class="lbd-rank-name">${esc(r.username)}${r.user_id === state.me ? ' <span class="lbd-you">you</span>' : ""}</span>
-          <span class="lbd-badge ${(STATUS[r.status] || [""])[0]}">${esc(r.label)}${r.status === "survived" ? ` · round ${r.out_round}` : ""}</span>
+          <span class="lbd-rank-pts">${r.points} pt${r.points === 1 ? "" : "s"}</span>
         </li>`).join("");
       return `<div class="card msp-panel lbd-over"><div class="head"><h3>Game over</h3></div>
         <div class="msp-panel-body"><ol class="lbd-ranking">${rows}</ol>
@@ -369,8 +325,7 @@
 
     function sidePanel() {
       const hist = (state.history || []).slice().reverse().map((h) =>
-        `<li><span class="msp-muted">R${h.round}</span> ${h.winner ? `${esc(h.winner)} · ${h.value}` : '<span class="msp-muted">no winner</span>'}${h.survivor
-          ? `<div class="lbd-hist-cp">Checkpoint: ${esc(h.survivor)} survives</div>` : ""}</li>`).join("");
+        `<li><span class="msp-muted">R${h.round}</span> ${h.winner ? `${esc(h.winner)} · ${h.value}` : '<span class="msp-muted">no winner</span>'}</li>`).join("");
       return `<div class="card msp-panel"><div class="head"><h3>Rounds</h3></div>
         <div class="msp-panel-body"><ul class="lbd-hist">${hist || '<li class="msp-muted">No rounds yet.</li>'}</ul></div></div>
         <div class="card msp-panel">${howTo()}</div>`;
@@ -408,13 +363,9 @@
       put("lbdMain", `${resultPanel()}${previousLine()}${actionPanel()}
         <div class="card lbd-scroll"><table class="msp-table lbd-table">
           <thead><tr><th>Player</th>
-            <th class="lbd-num" title="Card values won since the last checkpoint. Highest survives the checkpoint."><span class="lbd-long">Points</span><span class="lbd-short">Pts</span></th>
-            <th class="lbd-num" title="One per round won, kept all game. Breaks ties on points."><span class="lbd-long">Tokens</span><span class="lbd-short">Tok</span></th>
+            <th class="lbd-num" title="The card values you've won with. Most after the last round wins."><span class="lbd-long">Points</span><span class="lbd-short">Pts</span></th>
             <th class="lbd-pair">${state.phase === "reveal" ? "Pair" : "Pair · played"}</th></tr></thead>
           <tbody>${tableRows()}</tbody></table>
-          <p class="lbd-explain"><strong>Points</strong> are the card values you've won with since the last checkpoint:
-            the highest survives the checkpoint, then everyone's points go back to 0.
-            <strong>Tokens</strong> count rounds won, are kept all game, and only break ties on points.</p>
           <div class="lbd-key"><span><span class="lbd-card-sm is-won">2</span> won</span>
             <span><span class="lbd-card-sm is-cancelled">3</span> matched, cancelled</span>
             <span><span class="lbd-card-sm is-played">5</span> played</span>

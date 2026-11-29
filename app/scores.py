@@ -146,11 +146,11 @@ MODES: Dict[str, Dict[str, Any]] = {
     },
     "lone_bid": {
         "label": "Lone Bid",
-        "metric": "Survival score",
+        "metric": "Points",
         "unit": "",
         "href": "/lone-bid",
         "kind": "per_game",
-        "blurb": "Lowest unique number wins; the top scorer at each checkpoint survives.",
+        "blurb": "Lowest unique number wins; most points after three rounds takes the table.",
     },
     "dark_pool": {
         "label": "Dark Pool",

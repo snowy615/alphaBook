@@ -2,10 +2,9 @@
 
 Pinned: who wins a round (duplicates cancel, lowest single wins), what a
 round costs (played card gone, the other locked for exactly one round),
-checkpoints (top scorer survives, ties on tokens, points reset, tokens kept),
-hand resets, the full 18-round structure ending 1 prize / 1 runner-up /
-1 eliminated, the clock, and that nobody sees another player's pick before
-the phase closes.
+three rounds for every table size, the ranking by points (ties share a
+place, nobody eliminated), the clock, and that nobody sees another player's
+pick before the phase closes.
 """
 
 import datetime as dt
@@ -25,9 +24,9 @@ class FakeUser:
 
 
 def make_game(humans=7):
-    """Seven humans (u0..u6) dealt in and in the reveal phase of round 1."""
+    """``humans`` players (u0, u1, ...) filling every seat, in the reveal phase of round 1."""
     game = {"players": [lb.new_player(f"u{i}", f"p{i}") for i in range(humans)], "status": "lobby",
-            "created_by": "u0", "join_code": "AAA111"}
+            "created_by": "u0", "join_code": "AAA111", "seats": humans}
     lb.start(game, "normal", random.Random(0))
     return game
 
@@ -77,14 +76,14 @@ class TestWinner:
 
 
 class TestRound:
-    def test_winner_scores_face_value_and_a_token_and_cards_move(self):
+    def test_winner_scores_face_value_and_cards_move(self):
         g = make_game()
         pairs = {"u0": [1, 2], "u1": [1, 3], "u2": [2, 4], "u3": [3, 5], "u4": [4, 6], "u5": [5, 7], "u6": [6, 8]}
         cards = {"u0": 1, "u1": 1, "u2": 2, "u3": 3, "u4": 4, "u5": 5, "u6": 6}
         run_round(g, pairs, cards)
         u2 = lb.player(g, "u2")
         assert g["last"]["winner"] == "u2" and g["last"]["value"] == 2 and g["last"]["cancelled"] == [1]
-        assert (u2["score"], u2["tokens"]) == (2, 1)
+        assert u2["score"] == 2 and u2["rounds_won"] == 1
         assert 2 not in u2["hand"] and u2["locked"] == 4              # played gone, the other locked
         assert lb.player(g, "u0")["cancelled"] == 1
 
@@ -147,43 +146,31 @@ class TestRound:
         assert g["phase"] == "result" and g["history"][0]["round"] == 1
 
 
-class TestCheckpoints:
-    def test_top_scorer_survives_points_reset_tokens_stay(self):
-        g = make_game()
+class TestRanking:
+    def test_equal_points_share_a_place(self):
+        g = make_game(4)
+        for uid, pts in {"u0": 5, "u1": 7, "u2": 5, "u3": 0}.items():
+            lb.player(g, uid)["score"] = pts
+        assert [(place, p["user_id"]) for place, p in lb.ranking(g)][:1] == [(1, "u1")]
+        assert [place for place, _ in lb.ranking(g)] == [1, 2, 2, 4]
+
+    def test_the_last_round_ends_the_game_with_a_ranking(self):
+        g = make_game(4)
         g["round"] = 3
-        lb.player(g, "u1")["score"], lb.player(g, "u1")["tokens"] = 9, 2
-        lb.player(g, "u4")["score"], lb.player(g, "u4")["tokens"] = 5, 3
-        everyone_matches = {uid: [4, 5] for uid in ids(g)}
-        run_round(g, everyone_matches, {uid: 4 for uid in ids(g)})       # all cancel: nobody wins
-        assert g["last"]["winner"] is None and g["last"]["checkpoint"]["user_id"] == "u1"
-        assert lb.player(g, "u1")["status"] == "survived" and lb.player(g, "u1")["out_round"] == 3
-        assert len(lb.active(g)) == 6 and all(p["score"] == 0 for p in lb.active(g))
-        assert lb.player(g, "u4")["tokens"] == 3                          # tokens kept
+        lb.player(g, "u2")["score"] = 4
+        run_round(g, {"u0": [1, 2], "u1": [1, 3], "u2": [5, 6], "u3": [7, 8]},
+                  {"u0": 1, "u1": 1, "u2": 5, "u3": 7})                  # 1s cancel, u2's 5 wins
+        assert [f["user_id"] for f in g["last"]["final"]][:1] == ["u2"] and g["last"]["final"][0]["score"] == 9
         next_round(g)
-        assert g["round"] == 4 and "u1" not in g["reveals"] and len(lb.active(g)) == 6
-
-    def test_a_tie_on_points_goes_to_tokens(self):
-        g = make_game()
-        a, b = lb.player(g, "u1"), lb.player(g, "u2")
-        a["score"], a["tokens"] = 6, 1
-        b["score"], b["tokens"] = 6, 2
-        order, drawn = lb._standings([a, b], random.Random(0))
-        assert order[0] is b and not drawn
-        b["tokens"] = 1
-        _, drawn = lb._standings([a, b], random.Random(0))
-        assert drawn                                                     # level on both: a draw
-
-    def test_hands_reset_after_rounds_6_and_12(self):
-        g = make_game()
-        g["round"] = 6
-        for p in lb.active(g):
-            p["hand"], p["locked"] = [5, 6, 7], 6
-        run_round(g, {uid: [5, 7] for uid in ids(g)}, {uid: 5 for uid in ids(g)})
-        assert all(p["hand"] == list(lb.CARDS) and p["locked"] is None for p in lb.active(g))
+        assert g["status"] == "finished"
+        assert all(p["status"] == "active" for p in lb.players(g))     # nobody eliminated
+        table = lb.final_table(g)
+        assert table[0]["user_id"] == "u2" and table[0]["place"] == 1 and table[0]["points"] == 9
+        assert [r["place"] for r in table] == [1, 2, 2, 2]             # three on zero share 2nd
 
 
 class TestFullGame:
-    def test_eighteen_rounds_four_survivors_then_prize_runner_up_eliminated(self):
+    def test_three_rounds_then_a_ranking_by_points(self):
         rng = random.Random(5)
         g = {"players": [lb.new_player("h", "Hana")], "status": "lobby"}
         lb.start(g, "good", rng)
@@ -192,13 +179,10 @@ class TestFullGame:
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
             lb.advance(g, now, rng)
-        statuses = [p["status"] for p in lb.players(g)]
-        assert statuses.count("survived") == 4 and statuses.count("winner") == 1
-        assert statuses.count("runner_up") == 1 and statuses.count("eliminated") == 1
-        assert sorted(p["out_round"] for p in lb.players(g) if p["status"] == "survived") == [3, 6, 9, 12]
-        assert len(g["history"]) == 18
+        assert len(g["history"]) == 3
         table = lb.final_table(g)
-        assert table[0]["status"] == "winner" and table[-1]["status"] == "eliminated"
+        assert [r["points"] for r in table] == sorted((r["points"] for r in table), reverse=True)
+        assert sum(r["points"] for r in table) == sum(h["value"] or 0 for h in g["history"])
         view = lb.state_view(g, "g", FakeUser("h"))
         assert view["status"] == "finished" and len(view["results"]) == 7
 
@@ -211,51 +195,20 @@ class TestFullGame:
             while g["status"] == "playing":
                 now += dt.timedelta(seconds=60)
                 lb.advance(g, now, rng)
-            assert g["status"] == "finished"
+            assert g["status"] == "finished" and len(g["history"]) == 3
 
-
-class TestFixes:
-    def test_once_every_human_has_survived_the_bots_finish_at_once(self):
-        rng = random.Random(9)
-        g = {"players": [lb.new_player("h", "Hana")], "status": "lobby"}
-        lb.start(g, "normal", rng)
-        g["round"] = 3
-        lb.player(g, "h")["score"] = 99                                   # Hana tops the round-3 checkpoint
-        now = lb._now()
-        for _ in range(10):
-            if lb.player(g, "h")["status"] != "active":
-                break
-            if g["phase"] == "reveal" and "h" not in g["reveals"]:
-                lb.submit_reveal(g, "h", lb.available(lb.player(g, "h"))[:2])
-            if g["phase"] == "play" and "h" not in g["plays"]:
-                lb.submit_play(g, "h", g["reveals"]["h"][0])
-            lb.advance(g, now, rng)
-        assert lb.player(g, "h")["status"] == "survived"
-        assert g["status"] == "finished" and len(g["history"]) == 18 - 2   # rounds 3..18, no waiting
-
-    def test_how_a_place_was_settled(self):
-        a = {"score": 5, "tokens": 1}
-        assert lb.decided_by(a, {"score": 3, "tokens": 4}) == "points"
-        assert lb.decided_by(a, {"score": 5, "tokens": 0}) == "tokens"
-        assert lb.decided_by(a, {"score": 5, "tokens": 1}) == "draw"
-
-    def test_the_final_says_how_the_prize_and_the_elimination_were_settled(self):
+    def test_a_table_of_bots_plays_straight_through(self):
         rng = random.Random(4)
         g = {"players": [], "status": "lobby"}
         lb.start(g, "noob", rng)
-        lb.advance(g, lb._now(), rng)                                      # all bots: plays straight through
-        assert g["status"] == "finished"
-        assert set(g["last"]["final_decided"]) == {"prize", "elimination"}
-        assert [h.get("survivor") is not None for h in g["history"]].count(True) == 4
+        lb.advance(g, lb._now(), rng)
+        assert g["status"] == "finished" and len(g["history"]) == 3
 
 
 class TestTableSize:
-    def test_the_plan_for_each_table_size(self):
-        assert lb.plan_for(7) == {"seats": 7, "rounds": 18, "checkpoints": [3, 6, 9, 12], "resets": [6, 12],
-                                  "final_from": 13}                         # the original game
-        assert lb.plan_for(4) == {"seats": 4, "rounds": 9, "checkpoints": [3], "resets": [3], "final_from": 4}
-        assert lb.plan_for(3)["checkpoints"] == [] and lb.plan_for(3)["rounds"] == 6
-        assert lb.plan_for(6)["resets"] == [6, 9]                            # the final always starts fresh
+    def test_every_size_plays_three_rounds(self):
+        for n in range(lb.MIN_SEATS, lb.MAX_SEATS + 1):
+            assert lb.plan_for(n) == {"seats": n, "rounds": 3}
 
     def test_a_four_seat_game(self):
         rng = random.Random(2)
@@ -266,17 +219,7 @@ class TestTableSize:
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
             lb.advance(g, now, rng)
-        statuses = sorted(p["status"] for p in lb.players(g))
-        assert statuses == ["eliminated", "runner_up", "survived", "winner"]
-        assert next(p for p in lb.players(g) if p["status"] == "survived")["out_round"] == 3
-
-    def test_hands_reset_before_a_four_seat_final(self):
-        g = {"players": [lb.new_player(f"u{i}", f"p{i}") for i in range(4)], "status": "lobby", "seats": 4}
-        lb.start(g, "normal", random.Random(0))
-        g["round"] = 3
-        run_round(g, {uid: [6, 7] for uid in ids(g)}, {uid: 6 for uid in ids(g)})
-        assert all(p["hand"] == list(lb.CARDS) and p["locked"] is None for p in lb.active(g))
-        assert len(lb.active(g)) == 3
+        assert len(g["history"]) == 3 and len(lb.final_table(g)) == 4
 
     def test_old_tables_without_a_size_play_as_seven(self):
         assert lb.plan({})["seats"] == 7
@@ -289,9 +232,8 @@ class TestTableSize:
 
 
 class TestFeedback:
-    def test_coaching_for_each_outcome(self):
-        for outcome in ("winner", "survived", "runner_up", "eliminated"):
-            out = feedback.analyse("lone_bid", {"outcome": outcome, "out_round": 6, "tokens": 2, "rounds_won": 2,
-                                                "rounds_played": 9, "points_total": 7, "cancelled": 4,
-                                                "best_win": 5})
+    def test_coaching_for_each_place(self):
+        for place in (1, 2, 4):
+            out = feedback.analyse("lone_bid", {"place": place, "seats": 4, "points": 7, "rounds_won": 2,
+                                                "rounds_played": 3, "cancelled": 2, "best_win": 5})
             assert out["headline"] and out["stats"] and out["notes"]

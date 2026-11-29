@@ -31,8 +31,7 @@
     <div class="msp-hero">
       <h2>Lone Bid</h2>
       <p>Cards 1 to 8. Each round the lowest number that nobody else played wins. Show two
-        cards, see everyone else's, then play one. Only the top scorer survives each
-        checkpoint, and the last three play a final.</p>
+        cards, see everyone else's, then play one. Three rounds; most points wins.</p>
     </div>
 
     <div id="msg" class="msp-msg hidden"></div>
@@ -45,7 +44,7 @@
             seat left empty, so you can also play on your own.</p>
           <label class="msp-label" for="seats">Seats</label>
           <select id="seats" class="msp-input" style="margin-bottom:10px;">
-            {% for p in plans %}<option value="{{ p.seats }}"{% if p.seats == default_seats %} selected{% endif %}>{{ p.seats }} seats · {{ p.rounds }} rounds</option>{% endfor %}
+            {% for p in plans %}<option value="{{ p.seats }}"{% if p.seats == default_seats %} selected{% endif %}>{{ p.seats }} seats</option>{% endfor %}
           </select>
           <button class="btn primary" id="createBtn">Create table</button>
         </div>
@@ -68,7 +67,7 @@
           <li><strong>Show two.</strong> Everyone picks two cards from their hand. All pairs are revealed at once.</li>
           <li><strong>Play one.</strong> Everyone plays one of their two.</li>
           <li><strong>Lowest lone number wins.</strong> Numbers played more than once cancel. The lowest
-            number left scores its value in points, plus a token.</li>
+            number left scores its value in points.</li>
         </ol>
 
         <div class="lbd-example">Played: 1, 1, 2, 3, 5. The 1s cancel, so <strong>2 wins</strong> and scores 2 points.</div>
@@ -76,19 +75,16 @@
         <h4>Your cards</h4>
         <p>The card you play is used up. The one you kept can't be shown next round.</p>
 
-        <h4>Surviving</h4>
-        <p>Every 3 rounds the top scorer survives and leaves. Everyone else's points go back to 0;
-          tokens stay and break ties. The last three play a 6-round final with a full hand:
-          1st wins the prize, 2nd survives, 3rd is eliminated.</p>
-        <p class="msp-muted">{% for p in plans if p.seats > 3 %}{{ p.seats }} seats: {{ p.rounds }} rounds{% if not loop.last %} · {% endif %}{% endfor %}.</p>
+        <h4>Winning</h4>
+        <p>The game is 3 rounds. Most points wins, and everyone is ranked by points.</p>
 
         <p class="msp-muted lbd-small">Small print: run out of time and you get a random pick. Only you see your
-          cards. Leaderboard: prize 3, survived 2, eliminated 0.</p>
+          cards. Equal points share a place. The leaderboard records your points.</p>
       </div>
     </div>
   </div>
 
-  <script src="/static/lone_bid.js?v=6"></script>
+  <script src="/static/lone_bid.js?v=7"></script>
 </body>
 
 </html>
