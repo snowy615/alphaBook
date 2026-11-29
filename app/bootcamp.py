@@ -1566,7 +1566,7 @@ async def view_submission_file(project_id: str, file_id: str, user: User = Depen
 # Everyone in the Bootcamp sees which slots are taken, by which group. The
 # booking lives on the group's document; the one-instance lock keeps two
 # groups from taking the same slot at once.
-PRESENTATION_DAYS = ((dt.date(2026, 12, 2), "Exeter College"), (dt.date(2026, 12, 3), "Pembroke College"))
+PRESENTATION_DAYS = ((dt.date(2026, 12, 2), "Exeter College"), (dt.date(2026, 12, 3), "Harris Manchester College"))
 PRESENTATION_START = dt.time(17, 0)
 PRESENTATION_END = dt.time(20, 0)
 PRESENTATION_MINUTES = 20

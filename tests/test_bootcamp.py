@@ -1052,7 +1052,7 @@ class TestPresentations:
     def test_the_slots(self):
         slots = bc.presentation_slots()
         assert len(slots) == 18 and slots[0]["key"] == "2026-12-02T17:00" and slots[-1]["time"] == "19:40–20:00"
-        assert {s["venue"] for s in slots[:9]} == {"Exeter College"} and {s["venue"] for s in slots[9:]} == {"Pembroke College"}
+        assert {s["venue"] for s in slots[:9]} == {"Exeter College"} and {s["venue"] for s in slots[9:]} == {"Harris Manchester College"}
 
     def test_any_member_books_moves_and_frees_one_slot(self, group):
         run(bc.book_presentation(group, bc.PresentationIn(slot="2026-12-02T17:00"), CAMPER))
