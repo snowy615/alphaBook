@@ -150,7 +150,7 @@ MODES: Dict[str, Dict[str, Any]] = {
         "unit": "",
         "href": "/lone-bid",
         "kind": "per_game",
-        "blurb": "Lowest unique number wins each turn; most points after three rounds takes the table.",
+        "blurb": "Lowest unique number wins each turn; most points after two rounds takes the table.",
     },
     "dark_pool": {
         "label": "Dark Pool",

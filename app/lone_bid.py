@@ -4,7 +4,7 @@ Lone Bid — the lowest number nobody else played wins.
 
 Three to seven seats (four by default). Everyone starts each round with
 cards 1 to 8, and a round lasts until all eight are played: eight turns.
-A game is three rounds.
+A game is two rounds.
 
 Each turn:
 
@@ -20,7 +20,7 @@ Near the end of a round the choice runs out: with only one or two cards you
 may show, they are shown for you, and with only one shown it is played for
 you (the last two turns of every round play themselves).
 
-After three rounds the most points wins, and everyone is ranked by points.
+After two rounds the most points wins, and everyone is ranked by points.
 Equal points share a place. Nobody is eliminated.
 
 Anyone who hasn't chosen when the clock runs out gets a random legal choice.
@@ -68,7 +68,7 @@ MODE = "lone_bid"
 
 # ── Rules ────────────────────────────────────────────────────────────────────
 CARDS = tuple(range(1, 9))
-ROUNDS = 3
+ROUNDS = 2
 TURNS = len(CARDS)                     # a round lasts until every card is played
 DEFAULT_SEATS = 4
 MIN_SEATS, MAX_SEATS = 3, 7
@@ -76,7 +76,7 @@ OLD_TABLE_SEATS = 7                    # tables made before seats were a choice
 
 
 def plan_for(seats: int) -> Dict[str, Any]:
-    """The table size and length. Every size plays three rounds of eight turns."""
+    """The table size and length. Every size plays two rounds of eight turns."""
     return {"seats": max(MIN_SEATS, min(MAX_SEATS, int(seats))), "rounds": ROUNDS, "turns": TURNS}
 
 

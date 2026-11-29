@@ -3,7 +3,7 @@
 Pinned: who wins a round (duplicates cancel, lowest single wins), what a
 round costs (played card gone, the other locked for exactly one round),
 rounds of eight turns that end when every card is played (the last turns
-play themselves), three rounds for every table size, the ranking by points
+play themselves), two rounds for every table size, the ranking by points
 (ties share a place, nobody eliminated), the clock, and that nobody sees another player's
 pick before the phase closes.
 """
@@ -157,7 +157,7 @@ class TestRanking:
 
     def test_the_last_round_ends_the_game_with_a_ranking(self):
         g = make_game(4)
-        g["round"], g["turn"] = 3, 8
+        g["round"], g["turn"] = 2, 8
         lb.player(g, "u2")["score"] = 4
         run_round(g, {"u0": [1, 2], "u1": [1, 3], "u2": [5, 6], "u3": [7, 8]},
                   {"u0": 1, "u1": 1, "u2": 5, "u3": 7})                  # 1s cancel, u2's 5 wins
@@ -180,7 +180,7 @@ class TestFullGame:
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
             lb.advance(g, now, rng)
-        assert len(g["history"]) == 24
+        assert len(g["history"]) == 16
         table = lb.final_table(g)
         assert [r["points"] for r in table] == sorted((r["points"] for r in table), reverse=True)
         assert sum(r["points"] for r in table) == sum(h["value"] or 0 for h in g["history"])
@@ -196,14 +196,14 @@ class TestFullGame:
             while g["status"] == "playing":
                 now += dt.timedelta(seconds=60)
                 lb.advance(g, now, rng)
-            assert g["status"] == "finished" and len(g["history"]) == 24
+            assert g["status"] == "finished" and len(g["history"]) == 16
 
     def test_a_table_of_bots_plays_straight_through(self):
         rng = random.Random(4)
         g = {"players": [], "status": "lobby"}
         lb.start(g, "noob", rng)
         lb.advance(g, lb._now(), rng)
-        assert g["status"] == "finished" and len(g["history"]) == 24
+        assert g["status"] == "finished" and len(g["history"]) == 16
 
 
 class TestRounds:
@@ -271,7 +271,7 @@ class TestSkip:
 class TestTableSize:
     def test_every_size_plays_three_rounds(self):
         for n in range(lb.MIN_SEATS, lb.MAX_SEATS + 1):
-            assert lb.plan_for(n) == {"seats": n, "rounds": 3, "turns": 8}
+            assert lb.plan_for(n) == {"seats": n, "rounds": 2, "turns": 8}
 
     def test_a_four_seat_game(self):
         rng = random.Random(2)
@@ -282,7 +282,7 @@ class TestTableSize:
         while g["status"] == "playing":
             now += dt.timedelta(seconds=60)
             lb.advance(g, now, rng)
-        assert len(g["history"]) == 24 and len(lb.final_table(g)) == 4
+        assert len(g["history"]) == 16 and len(lb.final_table(g)) == 4
 
     def test_old_tables_without_a_size_play_as_seven(self):
         assert lb.plan({})["seats"] == 7
