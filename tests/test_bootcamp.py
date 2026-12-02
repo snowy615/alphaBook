@@ -1101,6 +1101,14 @@ def _score(user, gid, a=2, b=2, c=1, d=0.5, p=0, individual=None, overall=None, 
 
 
 class TestJudging:
+    def test_attendance_percent_shows_in_the_ranking(self):
+        registers = {"s1": {"u1": "present", "u2": "absent"}, "s2": {"u1": "late", "u2": "excused"}, "s3": {}}
+        att = bc.attendance_percents(registers)
+        assert att == {"u1": 90, "u2": 0}
+        roster = {"u1": {"name": "A", "email": ""}, "u2": {"name": "B", "email": ""}, "u3": {"name": "C", "email": ""}}
+        rows = {r["uid"]: r for r in bc.judging_table({}, [], roster, {}, att)["ranking"]}
+        assert (rows["u1"]["attendance"], rows["u2"]["attendance"], rows["u3"]["attendance"]) == (90, 0, None)
+
     def test_the_formula(self):
         assert bc.team_score({"a": 3, "b": 3, "c": 2, "d": 1, "p": 2}) == 13      # A + B × (1 + D) + C + P
         assert bc.team_score({"a": 2, "b": 2, "c": 1, "d": 0.5, "p": 0}) == 6

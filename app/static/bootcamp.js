@@ -1067,6 +1067,9 @@
         title="${tip || "Flag to reject"}" aria-pressed="${r.decision === "reject"}">Reject</button></span>`;
   }
 
+  // "(85%)" after a name: their attendance so far, or nothing until a session has been marked.
+  const attTag = (pct) => pct == null ? "" : ` <span class="bc-jd-att" title="Attendance so far">(${pct}%)</span>`;
+
   function rankingHtml() {
     const rows = jd.ranking;
     const undecided = rows.length - jd.counts.accept - jd.counts.reject;
@@ -1082,7 +1085,7 @@
         </tr></thead><tbody>${rows.map((r) => `
           <tr class="${r.decision ? `is-${r.decision}` : ""}">
             <td class="num">${r.rank ?? "—"}</td>
-            <td>${esc(r.name)}</td>
+            <td>${esc(r.name)}${attTag(r.attendance)}</td>
             <td class="bc-jd-hide-sm">${esc(r.project) || '<span class="msp-muted">no group</span>'}</td>
             <td class="num bc-jd-hide-sm">${fmt(r.team)}</td>
             <td class="num bc-jd-hide-sm">${fmt(r.bonus)}</td>
@@ -1100,7 +1103,7 @@
     const e = d.individual[m.uid] ?? 0;
     const o = d.overall[m.uid];
     const score = memberScore(d, m.uid);
-    return `<div class="bc-jd-member"><span class="bc-jd-member-name">${esc(m.name)}</span>
+    return `<div class="bc-jd-member"><span class="bc-jd-member-name">${esc(m.name)}${attTag(m.attendance)}</span>
       <span class="bc-jd-member-tools">
         <span class="bc-jd-member-label">E</span>${seg(jd.bonus.values, e, `data-id="${esc(g.id)}" data-uid="${esc(m.uid)}"`)}
         <label class="bc-jd-overall"><span class="bc-jd-member-label">or overall</span>
@@ -1198,8 +1201,8 @@
 
   function judgingCsv() {
     const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
-    const lines = [["Rank", "Name", "Email", "Group", "Team", "Bonus", "Score", "Flag"].join(",")];
-    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.project, r.team, r.bonus, r.score, r.decision].map(q).join(",")));
+    const lines = [["Rank", "Name", "Email", "Attendance %", "Group", "Team", "Bonus", "Score", "Flag"].join(",")];
+    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.attendance, r.project, r.team, r.bonus, r.score, r.decision].map(q).join(",")));
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
     a.download = "bootcamp-ranking.csv";

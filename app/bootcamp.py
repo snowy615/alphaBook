@@ -1731,9 +1731,20 @@ async def _decisions() -> Dict[str, Dict[str, Any]]:
     return {d.id: (d.to_dict() or {}) for d in await db_module.db.collection(DECISIONS).get()}
 
 
+def attendance_percents(registers: Dict[str, Dict[str, str]]) -> Dict[str, Optional[int]]:
+    """uid -> attendance percentage (None until a session counts), from the registers."""
+    per: Dict[str, Dict[str, str]] = {}
+    for sid, marks in registers.items():
+        for uid, mark in marks.items():
+            per.setdefault(uid, {})[sid] = mark
+    return {uid: attendance_summary(marks)["percent"] for uid, marks in per.items()}
+
+
 def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, Any]],
-                  roster: Dict[str, Dict[str, str]], decisions: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+                  roster: Dict[str, Dict[str, str]], decisions: Dict[str, Dict[str, Any]],
+                  attendance: Optional[Dict[str, Optional[int]]] = None) -> Dict[str, Any]:
     """The averages per group and the ranking of every Bootcamp member."""
+    attendance = attendance or {}
     by_project: Dict[str, List[Dict[str, Any]]] = {}
     for s in scores:
         if s.get("project_id") in projects:
@@ -1756,6 +1767,7 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
                      "team": groups[pid]["team"] if pid else None,
                      "bonus": mean(bonuses),
                      "score": mean(marks),
+                     "attendance": attendance.get(uid),
                      "decision": d.get("decision"),
                      "decided_by": (d.get("by_name") or "") if d.get("decision") else "",
                      "decided_at": _iso(d.get("at")) if d.get("decision") else None})
@@ -1773,10 +1785,11 @@ async def judging(user: User = Depends(require_editor)):
     """Everything an Analyst needs to judge: the rubric, the groups in
     presentation order with your own scores, and the ranking."""
     uid = str(user.id)
-    all_projects, roster, scores, decisions = await asyncio.gather(
-        _all_projects(), _roster(), _all_scores(), _decisions())       # one round trip, not four
+    all_projects, roster, scores, decisions, registers = await asyncio.gather(
+        _all_projects(), _roster(), _all_scores(), _decisions(), _registers())   # all at once, not in turn
     projects = {pid: p for pid, p in all_projects.items() if p.get("members")}
-    table = judging_table(projects, scores, roster, decisions)
+    attendance = attendance_percents(registers)
+    table = judging_table(projects, scores, roster, decisions, attendance)
     mine = {s["project_id"]: s for s in scores if s.get("analyst_id") == uid}
     order = {s["key"]: i for i, s in enumerate(presentation_slots())}
     labels = {s["key"]: f"{s['day_label']}, {s['time']}" for s in presentation_slots()}
@@ -1786,7 +1799,8 @@ async def judging(user: User = Depends(require_editor)):
         own = mine.get(pid)
         groups.append({
             "id": pid, "name": p.get("name") or "", "slot": slot, "slot_label": labels.get(slot, ""),
-            "members": [{"uid": u, "name": roster.get(u, {}).get("name", "(no longer in the Bootcamp)")}
+            "members": [{"uid": u, "name": roster.get(u, {}).get("name", "(no longer in the Bootcamp)"),
+                         "attendance": attendance.get(u)}
                         for u in p.get("members") or []],
             "mine": {k: own.get(k) for k in (*RUBRIC, "individual", "overall", "comment")} if own else None,
             **table["groups"][pid],
