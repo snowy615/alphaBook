@@ -1164,8 +1164,13 @@ class TestJudging:
         assert out["counts"] == {"accept": 1, "reject": 1}
         run(bc.set_decision("bc1", bc.DecisionIn(decision="reject"), ANALYST2))   # changed
         run(bc.set_decision("bc2", bc.DecisionIn(decision=None), ANALYST))        # cleared
-        flags = {r["uid"]: r["decision"] for r in run(bc.judging(ANALYST))["ranking"]}
-        assert flags["bc1"] == "reject" and flags["bc2"] is None
+        rows = {r["uid"]: r for r in run(bc.judging(ANALYST))["ranking"]}
+        assert rows["bc1"]["decision"] == "reject" and rows["bc2"]["decision"] is None
+        assert rows["bc2"]["decided_by"] == "" and rows["bc2"]["decided_at"] is None
+        assert run(bc.judging(ANALYST))["counts"] == {"accept": 0, "reject": 1}
+        history = db_module.db.collections[bc.DECISIONS]["bc1"]["history"]       # who changed what is kept
+        assert [(h["decision"], h["by_name"]) for h in history] == [("accept", "Warren Jin"), ("reject", "Sara Bo")]
+        assert [h["decision"] for h in db_module.db.collections[bc.DECISIONS]["bc2"]["history"]] == ["reject", None]
         assert db_module.db.collections["users"]["bc1"]["membership"] == mb.M_QUANT_BOOTCAMP   # nothing else happens
         with pytest.raises(HTTPException):
             run(bc.set_decision("bc1", bc.DecisionIn(decision="maybe"), ANALYST))
@@ -1229,3 +1234,30 @@ class TestJudging:
         assert exc.value.status_code == 400
         import inspect
         assert inspect.signature(bc.score_member).parameters["user"].default.dependency is bc.require_editor
+
+    def test_a_withdrawn_sheet_is_kept_aside_not_lost(self, judges):
+        _score(ANALYST, judges, comment="strong Q&A")
+        run(bc.withdraw_score(judges, ANALYST))
+        kept = list(db_module.db.collections[bc.WITHDRAWN].values())
+        assert len(kept) == 1 and kept[0]["comment"] == "strong Q&A" and kept[0]["withdrawn_at"]
+        assert f"{judges}__an1" not in db_module.db.collections[bc.SCORES]
+
+    def test_many_quick_scores_at_once_are_all_kept(self, judges, campers, monkeypatch):
+        async def slow_get(self):                     # like Firestore: the read is taken, then the answer
+            data = dict(self._store[self.id]) if self.id in self._store else None    # takes a while to arrive
+            await asyncio.sleep(0)
+            return type("Snap", (), {"id": self.id, "exists": data is not None,
+                                     "to_dict": lambda _s: dict(data) if data is not None else None})()
+        monkeypatch.setattr(_Ref, "get", slow_get)
+        for i in range(4, 12):                                                   # a bigger group
+            campers.collections["users"][f"bc{i}"] = {"username": f"m{i}", "full_name": f"M {i}",
+                                                       "membership": mb.M_QUANT_BOOTCAMP}
+        bc._bootcamp_cache.clear()
+        for i in range(4, 12):
+            run(bc.assign_member(judges, bc.AssignIn(uid=f"bc{i}"), ANALYST))
+
+        async def burst():
+            await asyncio.gather(*(bc.score_member(f"bc{i}", bc.OverallIn(overall=i), ANALYST) for i in range(4, 12)))
+        run(burst())
+        sheet = db_module.db.collections[bc.SCORES][f"{judges}__an1"]
+        assert sheet["overall"] == {f"bc{i}": i for i in range(4, 12)}               # none lost to another save

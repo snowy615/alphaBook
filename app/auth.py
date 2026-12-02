@@ -172,8 +172,11 @@ async def current_user(
 
 # Pages that poll once a second (a game table) would otherwise read the
 # user's document on every poll. This dependency remembers who a token
-# belongs to for a short while; use it only on read-only polling endpoints,
-# never where the request changes anything.
+# belongs to for POLL_USER_SECONDS. Use it where that much delay in an
+# account change (made admin, suspended) is acceptable: polling endpoints,
+# and pages whose own access rules are already cached as long or longer
+# (the Bootcamp's are cached for a minute). Never for sign-in, account or
+# payment changes.
 POLL_USER_SECONDS = 30
 _poll_users: Dict[str, tuple] = {}
 
@@ -193,6 +196,9 @@ async def current_user_for_polling(
         _poll_users.clear()
     _poll_users[token] = (now, user)
     return user
+
+
+current_user_cached = current_user_for_polling
 
 
 # ----- one person, one account, one application -----

@@ -61,7 +61,7 @@ from app import membership as mb
 from app.applications import (
     BASE_URL, COLLECTION as APPLICATIONS, LONDON_TZ, _fmt_when, _meet_block, bootcamp_schedule,
 )
-from app.auth import ALGORITHM, SECRET_KEY, current_user
+from app.auth import ALGORITHM, SECRET_KEY, current_user, current_user_cached
 from app.models import User
 
 router = APIRouter(prefix="/bootcamp", tags=["bootcamp"])
@@ -173,13 +173,13 @@ async def access_of(user: Optional[User]) -> Optional[str]:
     return None
 
 
-async def require_reader(user: User = Depends(current_user)) -> User:
+async def require_reader(user: User = Depends(current_user_cached)) -> User:
     if await access_of(user) is None:
         raise HTTPException(403, "The Bootcamp page is for Bootcamp members and the Analysts who run it")
     return user
 
 
-async def require_editor(user: User = Depends(current_user)) -> User:
+async def require_editor(user: User = Depends(current_user_cached)) -> User:
     if await access_of(user) != ACCESS_EDITOR:
         raise HTTPException(403, "Only Analysts can post on the Bootcamp page")
     return user
@@ -293,7 +293,7 @@ async def bootcamp_page(request: Request):
 # ── API ──────────────────────────────────────────────────────────────────────
 
 @router.get("/access")
-async def my_access(user: User = Depends(current_user)):
+async def my_access(user: User = Depends(current_user_cached)):
     """Whether to show this person the Bootcamp link, and as what."""
     return {"access": await access_of(user)}
 
@@ -302,12 +302,13 @@ async def my_access(user: User = Depends(current_user)):
 async def list_posts(user: User = Depends(require_reader)):
     """Every post, newest first, with the session schedule for the top of the page."""
     editor = await access_of(user) == ACCESS_EDITOR
-    docs = await db_module.db.collection(POSTS).get()
+    docs, members = await asyncio.gather(db_module.db.collection(POSTS).get(),
+                                         _members() if editor else asyncio.sleep(0, {}))
     posts = [_view(d.id, d.to_dict() or {}, editor) for d in docs]
     posts.sort(key=lambda p: p["created_at"] or "", reverse=True)
     out = {"can_edit": editor, "posts": posts, "sessions": bootcamp_schedule()}
     if editor:
-        out["member_count"] = len(await _members())
+        out["member_count"] = len(members)
     return out
 
 
@@ -617,8 +618,8 @@ def attendance_summary(marks: Dict[str, str]) -> Dict[str, Any]:
 async def attendance(user: User = Depends(require_reader)):
     """An Analyst gets the whole register; a member gets their own line."""
     sessions = bootcamp_schedule()
-    registers = await _registers()
-    if await access_of(user) == ACCESS_EDITOR:
+    registers, access = await asyncio.gather(_registers(), access_of(user))
+    if access == ACCESS_EDITOR:
         roster = await _roster()
         # Anyone marked who has since left the Bootcamp still shows, so marks don't vanish.
         for marks in registers.values():
@@ -692,7 +693,7 @@ _CODE_ALPHABET = "".join(c for c in string.ascii_uppercase + string.digits if c 
 _projects_lock = asyncio.Lock()
 
 
-async def require_member(user: User = Depends(current_user)) -> User:
+async def require_member(user: User = Depends(current_user_cached)) -> User:
     """Bootcamp members: the people who run and join group projects."""
     if await access_of(user) != ACCESS_READER:
         raise HTTPException(403, "Group projects are for Bootcamp members")
@@ -791,11 +792,9 @@ async def list_projects(user: User = Depends(require_reader)):
     """Every project, with who's in it and their Oxford emails. The owner
     also gets the join code and the requests waiting on them."""
     uid = str(user.id)
-    access = await access_of(user)
-    roster = await _roster()
+    access, roster, projects = await asyncio.gather(access_of(user), _roster(), _all_projects())
     who = lambda u: {"uid": u, **roster.get(u, {"name": "(no longer in the Bootcamp)", "email": ""})}  # noqa: E731
     out = []
-    projects = await _all_projects()
     for pid, p in projects.items():
         members = list(p.get("members") or [])
         is_owner = p.get("owner") == uid
@@ -822,13 +821,14 @@ async def list_projects(user: User = Depends(require_reader)):
     placed = {u for p in projects.values() for u in p.get("members") or []}
     undecided = sorted(({"uid": u, **who(u)} for u in roster if u not in placed), key=lambda m: m["name"].lower())
     editor = access == ACCESS_EDITOR
-    extras = await checkin_extras(projects, uid, editor, roster)
+    extras, reviewers = await asyncio.gather(checkin_extras(projects, uid, editor, roster),
+                                             _list_reviewers() if editor else asyncio.sleep(0, []))
     for view in out:
         if view["id"] in extras:
             view["week7"] = extras[view["id"]]
     return {"projects": out, "is_member": access == ACCESS_READER, "can_moderate": editor,
             "in_project": any(v["is_member"] for v in out), "undecided": undecided, "me": uid,
-            "analysts": [{"id": a["id"], "name": a["name"]} for a in await _list_reviewers()] if editor else [],
+            "analysts": [{"id": a["id"], "name": a["name"]} for a in reviewers] if editor else [],
             "week7": {"first_day": CHECKIN_FIRST_DAY.isoformat(), "last_day": CHECKIN_LAST_DAY.isoformat(),
                       "minutes": CHECKIN_MINUTES},
             "presentations": _presentation_schedule(projects, editor)}
@@ -1663,7 +1663,13 @@ async def cancel_presentation(project_id: str, user: User = Depends(require_read
 # when it's set.
 
 SCORES = "bootcamp_scores"
+WITHDRAWN = "bootcamp_scores_withdrawn"     # withdrawn sheets are kept here, not deleted
 DECISIONS = "bootcamp_decisions"
+DECISION_HISTORY = 30                      # changes kept on each person's flag
+# Saving a sheet can mean reading it, changing one score and writing it back
+# (a score typed in the ranking). The app runs on one instance, so this lock
+# keeps two quick saves from writing over each other.
+_scores_lock = asyncio.Lock()
 DECISION_VALUES = ("accept", "reject")
 COMMENT_MAX = 2000
 
@@ -1750,8 +1756,9 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
                      "team": groups[pid]["team"] if pid else None,
                      "bonus": mean(bonuses),
                      "score": mean(marks),
-                     "decision": d.get("decision"), "decided_by": d.get("by_name") or "",
-                     "decided_at": _iso(d.get("at"))})
+                     "decision": d.get("decision"),
+                     "decided_by": (d.get("by_name") or "") if d.get("decision") else "",
+                     "decided_at": _iso(d.get("at")) if d.get("decision") else None})
     rows.sort(key=lambda r: (r["score"] is None, -(r["score"] or 0), r["name"].lower()))
     rank, last = 0, None
     for i, r in enumerate(rows):
@@ -1766,10 +1773,10 @@ async def judging(user: User = Depends(require_editor)):
     """Everything an Analyst needs to judge: the rubric, the groups in
     presentation order with your own scores, and the ranking."""
     uid = str(user.id)
-    projects = {pid: p for pid, p in (await _all_projects()).items() if p.get("members")}
-    roster = await _roster()
-    scores = await _all_scores()
-    table = judging_table(projects, scores, roster, await _decisions())
+    all_projects, roster, scores, decisions = await asyncio.gather(
+        _all_projects(), _roster(), _all_scores(), _decisions())       # one round trip, not four
+    projects = {pid: p for pid, p in all_projects.items() if p.get("members")}
+    table = judging_table(projects, scores, roster, decisions)
     mine = {s["project_id"]: s for s in scores if s.get("analyst_id") == uid}
     order = {s["key"]: i for i, s in enumerate(presentation_slots())}
     labels = {s["key"]: f"{s['day_label']}, {s['time']}" for s in presentation_slots()}
@@ -1845,19 +1852,31 @@ async def score_project(project_id: str, req: ScoreIn, user: User = Depends(requ
     analyst = str(user.id)
     doc = {**sheet, "individual": individual, "overall": overall, "comment": comment, "project_id": project_id,
            "analyst_id": analyst, "analyst_name": await _name_of(user), "updated_at": _now()}
-    await db_module.db.collection(SCORES).document(_score_id(project_id, analyst)).set(doc)
+    async with _scores_lock:
+        await db_module.db.collection(SCORES).document(_score_id(project_id, analyst)).set(doc)
     return {"ok": True, "team": team_score(sheet) if has_rubric(sheet) else None,
             "individual": {u: sheet_score(doc, u) for u in members}}
 
 
 @router.delete("/projects/{project_id}/score")
 async def withdraw_score(project_id: str, user: User = Depends(require_editor)):
-    """Take your scores for a group back out of the averages."""
-    ref = db_module.db.collection(SCORES).document(_score_id(project_id, str(user.id)))
-    if not (await ref.get()).exists:
-        raise HTTPException(404, "You haven't scored this group")
-    await ref.delete()
+    """Take your scores for a group back out of the averages. The sheet is
+    kept in WITHDRAWN, so a slip can be undone by hand."""
+    sid = _score_id(project_id, str(user.id))
+    async with _scores_lock:
+        ref = db_module.db.collection(SCORES).document(sid)
+        snap = await ref.get()
+        if not snap.exists:
+            raise HTTPException(404, "You haven't scored this group")
+        await _archive_sheet(sid, snap.to_dict() or {})
+        await ref.delete()
     return {"ok": True}
+
+
+async def _archive_sheet(sid: str, sheet: Dict[str, Any]) -> None:
+    stamp = _now()
+    await db_module.db.collection(WITHDRAWN).document(f"{sid}__{stamp.strftime('%Y%m%dT%H%M%S%f')}").set(
+        {**sheet, "withdrawn_at": stamp})
 
 
 class OverallIn(BaseModel):
@@ -1875,21 +1894,25 @@ async def score_member(member_uid: str, req: OverallIn, user: User = Depends(req
     if pid is None:
         raise HTTPException(400, "They aren't in a group, so there's nothing to score them on yet")
     analyst = str(user.id)
-    ref = db_module.db.collection(SCORES).document(_score_id(pid, analyst))
-    snap = await ref.get()
-    sheet = (snap.to_dict() or {}) if snap.exists else {
-        **{k: None for k in RUBRIC}, "individual": {}, "comment": "", "project_id": pid, "analyst_id": analyst}
-    overall = dict(sheet.get("overall") or {})
-    if req.overall is None:
-        overall.pop(member_uid, None)
-    else:
-        overall[member_uid] = round(float(req.overall), 2)
-    sheet.update({"overall": overall, "analyst_name": await _name_of(user), "updated_at": _now()})
-    if not has_rubric(sheet) and not overall:
-        if snap.exists:
-            await ref.delete()           # nothing left on the sheet
-    else:
-        await ref.set(sheet)
+    name = await _name_of(user)
+    sid = _score_id(pid, analyst)
+    async with _scores_lock:
+        ref = db_module.db.collection(SCORES).document(sid)
+        snap = await ref.get()
+        sheet = (snap.to_dict() or {}) if snap.exists else {
+            **{k: None for k in RUBRIC}, "individual": {}, "comment": "", "project_id": pid, "analyst_id": analyst}
+        overall = dict(sheet.get("overall") or {})
+        if req.overall is None:
+            overall.pop(member_uid, None)
+        else:
+            overall[member_uid] = round(float(req.overall), 2)
+        sheet.update({"overall": overall, "analyst_name": name, "updated_at": _now()})
+        if not has_rubric(sheet) and not overall:
+            if snap.exists:              # nothing left on the sheet
+                await _archive_sheet(sid, snap.to_dict() or {})
+                await ref.delete()
+        else:
+            await ref.set(sheet)
     return {"ok": True, "overall": overall.get(member_uid), "score": sheet_score(sheet, member_uid)}
 
 
@@ -1904,9 +1927,13 @@ async def set_decision(member_uid: str, req: DecisionIn, user: User = Depends(re
         raise HTTPException(400, "Choose accept or reject")
     if member_uid not in await _roster():
         raise HTTPException(404, "That person isn't in the Bootcamp")
-    ref = db_module.db.collection(DECISIONS).document(member_uid)
-    if req.decision is None:
-        await ref.delete()
-    else:
-        await ref.set({"decision": req.decision, "by": str(user.id), "by_name": await _name_of(user), "at": _now()})
-    return {"ok": True, "decision": req.decision}
+    name, now = await _name_of(user), _now()
+    async with _scores_lock:
+        ref = db_module.db.collection(DECISIONS).document(member_uid)
+        snap = await ref.get()
+        history = list(((snap.to_dict() or {}).get("history") or []) if snap.exists else [])
+        history.append({"decision": req.decision, "by": str(user.id), "by_name": name, "at": now})
+        # Cleared flags keep their document, so the history of who changed what stays.
+        await ref.set({"decision": req.decision, "by": str(user.id), "by_name": name, "at": now,
+                       "history": history[-DECISION_HISTORY:]})
+    return {"ok": True, "decision": req.decision, "by_name": name if req.decision else ""}

@@ -1146,7 +1146,27 @@
       </div></div></article>`;
   }
 
-  function drawJudging() {
+  // Redrawing replaces the boxes, so whatever box you're typing in (and what
+  // you've typed so far) is put back afterwards.
+  function keepFocus(draw) {
+    const el = document.activeElement;
+    const key = el && ["jdQuick", "jdOverall", "jdComment"].find((k) => el.dataset && el.dataset[k] != null);
+    const saved = key ? { key, id: el.dataset[key], uid: el.dataset.uid || "", value: el.value,
+      start: el.selectionStart, end: el.selectionEnd } : null;
+    draw();
+    if (!saved) return;
+    const attr = { jdQuick: "data-jd-quick", jdOverall: "data-jd-overall", jdComment: "data-jd-comment" }[saved.key];
+    const sel = `[${attr}="${CSS.escape(saved.id)}"]${saved.uid ? `[data-uid="${CSS.escape(saved.uid)}"]` : ""}`;
+    const box = document.querySelector(sel);
+    if (!box) return;
+    box.value = saved.value;
+    box.focus();
+    try { if (saved.start != null) box.setSelectionRange(saved.start, saved.end); } catch { /* number inputs */ }
+  }
+
+  function drawJudging() { keepFocus(drawJudgingNow); }
+
+  function drawJudgingNow() {
     const scored = jd.groups.filter((g) => g.mine).length;
     $("#judgingView").innerHTML = `<div class="card bc-jd-head"><h3>Mini-project pitch judging</h3>
         <p class="bc-hint">15-minute presentation and 5-minute Q&A. Score each group once on A–D and P, then give each member
@@ -1160,10 +1180,19 @@
       ${jd.groups.map(groupHtml).join("") || '<p class="bc-empty">No groups yet.</p>'}`;
   }
 
+  // Only the newest answer is drawn: a slow older one can't overwrite it.
+  let jdSeq = 0;
   async function loadJudging() {
-    try { jd = await api("/bootcamp/judging"); } catch (err) {
-      $("#judgingView").innerHTML = `<p class="bc-empty">Couldn't load judging: ${esc(err.message)}</p>`; return;
+    const seq = ++jdSeq;
+    if (jd) drawJudging();                 // what we had, at once, while the fresh copy loads
+    let fresh;
+    try { fresh = await api("/bootcamp/judging"); } catch (err) {
+      if (seq === jdSeq && !jd) $("#judgingView").innerHTML = `<p class="bc-empty">Couldn't load judging: ${esc(err.message)}</p>`;
+      else if (seq === jdSeq) showMsg(`Couldn't refresh judging: ${err.message}`, false);
+      return;
     }
+    if (seq !== jdSeq) return;
+    jd = fresh;
     drawJudging();
   }
 
@@ -1188,14 +1217,22 @@
       showMsg(`Give a score between 0 and ${jd.max_overall}.`, false); return;
     }
     const row = jd.ranking.find((r) => r.uid === uid);
+    if (row && (row.my_overall ?? null) === value) return;          // nothing changed
+    const before = row ? row.my_overall : null;
+    jdSeq++;                                                          // an older refresh mustn't undo this
+    if (row) row.my_overall = value;
+    const draft = row && jdDraft[row.project_id];
+    if (draft) { if (value == null) delete draft.overall[uid]; else draft.overall[uid] = value; }
     try {
-      box.disabled = true;
       await send("PUT", `/bootcamp/members/${encodeURIComponent(uid)}/score`, { overall: value });
-      const draft = row && jdDraft[row.project_id];
-      if (draft) { if (value == null) delete draft.overall[uid]; else draft.overall[uid] = value; }
       showMsg(value == null ? `Cleared your score for ${row ? row.name : "them"}.` : `Saved ${value} for ${row ? row.name : "them"}.`, true);
-      await loadJudging();
-    } catch (err) { showMsg(err.message, false); box.disabled = false; }
+      loadJudging();                                                  // new averages, in the background
+    } catch (err) {
+      if (row) row.my_overall = before;
+      if (draft) { if (before == null) delete draft.overall[uid]; else draft.overall[uid] = before; }
+      showMsg(`Not saved: ${err.message}`, false);
+      drawJudging();
+    }
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.target.closest("[data-jd-quick]")) e.target.blur();
@@ -1263,9 +1300,24 @@
         await loadJudging();
       } else if (act === "flag") {
         const row = jd.ranking.find((r) => r.uid === b.dataset.uid);
-        const next = row && row.decision === b.dataset.v ? null : b.dataset.v;
-        await send("PUT", `/bootcamp/decisions/${encodeURIComponent(b.dataset.uid)}`, { decision: next });
-        await loadJudging();
+        if (!row) return;
+        const before = { decision: row.decision, decided_by: row.decided_by };
+        const next = row.decision === b.dataset.v ? null : b.dataset.v;
+        const recount = () => { jd.counts = { accept: 0, reject: 0 }; jd.ranking.forEach((r) => { if (r.decision) jd.counts[r.decision] += 1; }); };
+        jdSeq++;                                                      // an older refresh mustn't undo this
+        row.decision = next;                                          // shows at once
+        recount();
+        drawJudging();
+        try {
+          const res = await send("PUT", `/bootcamp/decisions/${encodeURIComponent(row.uid)}`, { decision: next });
+          row.decided_by = res.by_name || "";
+          drawJudging();
+        } catch (err) {
+          Object.assign(row, before);
+          recount();
+          drawJudging();
+          throw err;
+        }
       }
     } catch (err) { showMsg(err.message, false); b.disabled = false; }
   });
