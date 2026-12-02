@@ -95,16 +95,21 @@
     .bc-jd-seg .bc-tab { min-width: 40px; font-variant-numeric: tabular-nums; }
     .bc-jd-total { display: flex; gap: 18px; flex-wrap: wrap; padding: 10px 0; font-variant-numeric: tabular-nums; }
     .bc-jd-total strong { font-size: 18px; color: var(--brand); }
-    .bc-jd-member { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--border); }
-    .bc-jd-member-name { font-weight: 600; min-width: 140px; }
-    .bc-jd-member-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    /* Fixed columns, so every member's controls line up whatever the length of their name. */
+    .bc-jd-member { display: grid; grid-template-columns: 1fr; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .bc-jd-member-name { font-weight: 600; overflow-wrap: anywhere; }
+    .bc-jd-member-tools { display: grid; grid-template-columns: auto auto auto 1fr auto; align-items: center; gap: 8px; }
     .bc-jd-member-label { font-size: 12px; color: var(--muted); }
     .bc-jd-overall { display: inline-flex; align-items: center; gap: 6px; }
     .bc-jd-overall input { width: 78px; margin: 0; padding: 5px 8px; }
     .bc-jd-overall input:invalid { border-color: var(--red); }
     .bc-jd-quick { width: 74px; margin: 0; padding: 4px 6px; text-align: right; }
     .bc-jd-quick:invalid { border-color: var(--red); }
-    .bc-jd-member-score { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; min-width: 110px; text-align: right; }
+    .bc-jd-member-score { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; text-align: right; white-space: nowrap; }
+    .bc-jd-member .bc-jd-seg .bc-tab { padding: 5px 10px; min-width: 38px; }
+    @media (max-width: 640px) {
+      .bc-jd-member-tools { display: flex; flex-wrap: wrap; }
+    }
     @media (max-width: 640px) { .bc-jd-hide-sm { display: none; } }
     .bc-main-tabs .bc-tab { font-size: 14.5px; padding: 8px 20px; }
     .bc-att-me { display: grid; grid-template-columns: auto 1fr; gap: 6px 22px; align-items: center; padding: 18px 20px; margin-bottom: 14px; }
