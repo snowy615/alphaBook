@@ -61,7 +61,7 @@ from app import membership as mb
 from app.applications import (
     BASE_URL, COLLECTION as APPLICATIONS, LONDON_TZ, _fmt_when, _meet_block, bootcamp_schedule,
 )
-from app.auth import ALGORITHM, SECRET_KEY, current_user, current_user_cached
+from app.auth import ALGORITHM, SECRET_KEY, current_user_cached
 from app.models import User
 
 router = APIRouter(prefix="/bootcamp", tags=["bootcamp"])
