@@ -1095,16 +1095,17 @@ def judges(group, campers):
     return group
 
 
-def _score(user, gid, a=2, b=2, c=1, d=0.5, individual=None, overall=None, comment=""):
-    return run(bc.score_project(gid, bc.ScoreIn(a=a, b=b, c=c, d=d, individual=individual or {},
+def _score(user, gid, a=2, b=2, c=1, d=0.5, p=0, individual=None, overall=None, comment=""):
+    return run(bc.score_project(gid, bc.ScoreIn(a=a, b=b, c=c, d=d, p=p, individual=individual or {},
                                                 overall=overall or {}, comment=comment), user))
 
 
 class TestJudging:
     def test_the_formula(self):
-        assert bc.team_score({"a": 3, "b": 3, "c": 2, "d": 1}) == 11      # A + B × (1 + D) + C
-        assert bc.team_score({"a": 2, "b": 2, "c": 1, "d": 0.5}) == 6
-        assert bc.max_individual() == 13
+        assert bc.team_score({"a": 3, "b": 3, "c": 2, "d": 1, "p": 2}) == 13      # A + B × (1 + D) + C + P
+        assert bc.team_score({"a": 2, "b": 2, "c": 1, "d": 0.5, "p": 0}) == 6
+        assert bc.team_score({"a": 2, "b": 2, "c": 1, "d": 0.5, "p": 1.5}) == 7.5
+        assert bc.max_individual() == 15 == bc.OVERALL_MAX
 
     def test_one_analyst_scores_a_group_and_its_members(self, judges):
         out = _score(ANALYST, judges, individual={"bc1": 1.5})
@@ -1115,7 +1116,7 @@ class TestJudging:
         assert top["bc3"]["score"] is None and top["bc3"]["rank"] is None          # not in a group: unranked
 
     def test_scores_from_several_analysts_are_averaged_and_one_each(self, judges):
-        _score(ANALYST, judges, a=3, b=3, c=2, d=1, individual={"bc1": 2})        # team 11, bc1 13
+        _score(ANALYST, judges, a=3, b=3, c=2, d=1, individual={"bc1": 2})        # team 11 (P 0), bc1 13
         _score(ANALYST2, judges, a=1, b=1, c=0, d=0.25, individual={"bc1": 0})    # team 2.25, bc1 2.25
         _score(ANALYST2, judges, a=1, b=1, c=0, d=0.25, individual={"bc1": 0})    # saving again replaces, not adds
         out = run(bc.judging(ANALYST))
@@ -1135,7 +1136,7 @@ class TestJudging:
         assert next(r for r in out["ranking"] if r["uid"] == "bc1")["score"] is None
 
     def test_only_the_rubric_values_are_accepted(self, judges):
-        for bad in ({"a": 4}, {"b": 0}, {"c": 3}, {"d": 0.75}):
+        for bad in ({"a": 4}, {"b": 0}, {"c": 3}, {"d": 0.75}, {"p": 2.5}):
             with pytest.raises(HTTPException) as exc:
                 _score(ANALYST, judges, **bad)
             assert exc.value.status_code == 400
@@ -1180,7 +1181,7 @@ class TestJudging:
     def test_an_overall_score_replaces_the_rubric_for_that_member(self, judges):
         out = _score(ANALYST, judges, individual={"bc1": 2}, overall={"bc1": 12.5})   # rubric team 6
         assert out["individual"] == {"bc1": 12.5, "bc2": 6}
-        _score(ANALYST2, judges, a=None, b=None, c=None, d=None, overall={"bc1": 3})  # overall only, no rubric
+        _score(ANALYST2, judges, a=None, b=None, c=None, d=None, p=None, overall={"bc1": 3})  # overall only
         rows = {r["uid"]: r for r in run(bc.judging(ANALYST))["ranking"]}
         assert rows["bc1"]["score"] == round((12.5 + 3) / 2, 2)
         assert rows["bc2"]["score"] == 6                       # the second sheet gave bc2 nothing, so it doesn't count
@@ -1193,10 +1194,38 @@ class TestJudging:
         assert run(bc.judging(ANALYST))["max_overall"] == 15
 
     def test_a_sheet_needs_the_whole_rubric_or_an_overall_score(self, judges):
-        for bad in ({"a": None, "b": None, "c": None, "d": None},                    # nothing at all
-                    {"d": None},                                                     # rubric half done
+        for bad in ({"a": None, "b": None, "c": None, "d": None, "p": None},         # nothing at all
+                    {"p": None},                                                     # rubric half done
                     {"overall": {"bc1": 15.5}},                                      # over the maximum
                     {"overall": {"bc1": -1}}):
             with pytest.raises(HTTPException) as exc:
                 _score(ANALYST, judges, **bad)
             assert exc.value.status_code == 400
+
+    def test_a_score_typed_in_the_ranking_goes_on_your_sheet(self, judges):
+        out = run(bc.score_member("bc1", bc.OverallIn(overall=14), ANALYST))      # no sheet yet: one is made
+        assert out["score"] == 14
+        rows = {r["uid"]: r for r in run(bc.judging(ANALYST))["ranking"]}
+        assert rows["bc1"]["score"] == 14 and rows["bc1"]["my_overall"] == 14
+        assert rows["bc2"]["score"] is None                                      # nobody else got anything
+        _score(ANALYST, judges, overall={"bc1": 14})                               # the form keeps it as well
+        run(bc.score_member("bc2", bc.OverallIn(overall=9.5), ANALYST))
+        sheet = db_module.db.collections[bc.SCORES][f"{judges}__an1"]
+        assert sheet["overall"] == {"bc1": 14, "bc2": 9.5} and sheet["a"] == 2      # rubric left alone
+        run(bc.score_member("bc1", bc.OverallIn(overall=None), ANALYST))          # cleared: back to the rubric
+        rows = {r["uid"]: r for r in run(bc.judging(ANALYST))["ranking"]}
+        assert rows["bc1"]["score"] == 6 and rows["bc1"]["my_overall"] is None
+
+    def test_clearing_the_last_ranking_score_removes_an_empty_sheet(self, judges):
+        run(bc.score_member("bc1", bc.OverallIn(overall=8), ANALYST))
+        run(bc.score_member("bc1", bc.OverallIn(overall=None), ANALYST))
+        assert f"{judges}__an1" not in db_module.db.collections[bc.SCORES]
+
+    def test_ranking_scores_are_checked(self, judges):
+        with pytest.raises(HTTPException):
+            run(bc.score_member("bc1", bc.OverallIn(overall=15.5), ANALYST))
+        with pytest.raises(HTTPException) as exc:
+            run(bc.score_member("bc3", bc.OverallIn(overall=10), ANALYST))      # not in a group
+        assert exc.value.status_code == 400
+        import inspect
+        assert inspect.signature(bc.score_member).parameters["user"].default.dependency is bc.require_editor

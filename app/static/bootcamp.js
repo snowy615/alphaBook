@@ -1022,8 +1022,9 @@
   const jdOpen = new Set();
   const jdDraft = {};            // group id -> unsaved scores
   const fmt = (n) => n == null ? "—" : (Math.round(n * 100) / 100).toString();
-  const teamOf = (s) => s.a == null || s.b == null || s.c == null || s.d == null ? null : s.a + s.b * (1 + s.d) + s.c;
-  const picked = (s) => ["a", "b", "c", "d"].filter((k) => s[k] != null).length;
+  const RUBRIC_KEYS = ["a", "b", "c", "d", "p"];
+  const teamOf = (s) => RUBRIC_KEYS.some((k) => s[k] == null) ? null : s.a + s.b * (1 + s.d) + s.c + s.p;
+  const picked = (s) => RUBRIC_KEYS.filter((k) => s[k] != null).length;
   // One member's score on this sheet: an overall score if given, else the rubric.
   const memberScore = (s, uid) => {
     const o = s.overall[uid];
@@ -1036,15 +1037,15 @@
   // Why the sheet can't be saved yet, or "" if it can.
   const blocker = (s) => {
     const n = picked(s), overalls = Object.values(s.overall).filter((v) => v != null).length;
-    if (n > 0 && n < 4) return "Pick all of A–D, or clear them and give overall scores.";
-    if (n === 0 && !overalls) return "Pick A–D, or give an overall score.";
+    if (n > 0 && n < RUBRIC_KEYS.length) return "Pick all of A–D and P, or clear them and give overall scores.";
+    if (n === 0 && !overalls) return "Pick A–D and P, or give an overall score.";
     return "";
   };
 
   function scoreDraft(g) {
     if (!jdDraft[g.id]) {
       const m = g.mine || {};
-      jdDraft[g.id] = { a: m.a ?? null, b: m.b ?? null, c: m.c ?? null, d: m.d ?? null,
+      jdDraft[g.id] = { a: m.a ?? null, b: m.b ?? null, c: m.c ?? null, d: m.d ?? null, p: m.p ?? null,
         individual: { ...(m.individual || {}) }, overall: { ...(m.overall || {}) }, comment: m.comment || "" };
     }
     return jdDraft[g.id];
@@ -1073,10 +1074,11 @@
         <div class="bc-pj-top"><h3>Ranking</h3>
           <span class="bc-meta">${jd.counts.accept} accept · ${jd.counts.reject} reject · ${undecided} undecided</span>
           <button class="btn ghost" data-jd="csv" type="button">Download CSV</button></div>
-        <p class="bc-hint">Each person's score is the average of the scores Analysts gave them. Accept and reject are
-          flags only: nothing happens to anyone's account until decisions are released.</p>
+        <p class="bc-hint">Each person's score is the average of the scores Analysts gave them. Type a number in
+          <strong>Your score</strong> (out of ${fmt(jd.max_overall)}) to score someone directly: it replaces your rubric
+          score for them. Accept and reject are flags only: nothing happens to anyone's account until decisions are released.</p>
         <div class="bc-jd-scroll"><table class="bc-jd-rank"><thead><tr>
-          <th class="num">#</th><th>Name</th><th class="bc-jd-hide-sm">Group</th>          <th class="num bc-jd-hide-sm">Team</th><th class="num bc-jd-hide-sm">Bonus</th><th class="num">Score</th><th>Flag</th>
+          <th class="num">#</th><th>Name</th><th class="bc-jd-hide-sm">Group</th>          <th class="num bc-jd-hide-sm">Team</th><th class="num bc-jd-hide-sm">Bonus</th><th class="num">Score</th><th class="num">Your score</th><th>Flag</th>
         </tr></thead><tbody>${rows.map((r) => `
           <tr class="${r.decision ? `is-${r.decision}` : ""}">
             <td class="num">${r.rank ?? "—"}</td>
@@ -1085,6 +1087,11 @@
             <td class="num bc-jd-hide-sm">${fmt(r.team)}</td>
             <td class="num bc-jd-hide-sm">${fmt(r.bonus)}</td>
             <td class="num bc-jd-score">${fmt(r.score)}</td>
+            <td class="num">${r.project_id ? `<input class="msp-input bc-jd-quick" type="number" min="0" max="${jd.max_overall}" step="0.5"
+                inputmode="decimal" data-jd-quick="${esc(r.uid)}" value="${r.my_overall == null ? "" : r.my_overall}" placeholder="/ ${fmt(jd.max_overall)}"
+                aria-label="Your overall score for ${esc(r.name)} out of ${fmt(jd.max_overall)}"
+                title="Type a score out of ${fmt(jd.max_overall)} and press Enter. It replaces your rubric score for them. Clear it to go back to the rubric.">`
+              : '<span class="msp-muted">—</span>'}</td>
             <td>${flagButtons(r.uid)}</td>
           </tr>`).join("")}</tbody></table></div></div>`;
   }
@@ -1142,10 +1149,10 @@
   function drawJudging() {
     const scored = jd.groups.filter((g) => g.mine).length;
     $("#judgingView").innerHTML = `<div class="card bc-jd-head"><h3>Mini-project pitch judging</h3>
-        <p class="bc-hint">15-minute presentation and 5-minute Q&A. Score each group once on A–D, then give each member
+        <p class="bc-hint">15-minute presentation and 5-minute Q&A. Score each group once on A–D and P, then give each member
           a bonus (E), or give anyone an overall score out of ${fmt(jd.max_overall)} instead. Every Analyst scores
           separately and the scores are averaged. Members can't see any of this.</p>
-        <p class="bc-jd-formula">${esc(jd.formula)} · rubric max ${fmt(jd.max_individual)} · overall scores out of ${fmt(jd.max_overall)}</p>
+        <p class="bc-jd-formula">${esc(jd.formula)} · max ${fmt(jd.max_individual)}</p>
         <p class="bc-meta" style="margin:6px 0 0;">You've scored ${scored} of ${jd.groups.length} groups.</p></div>
       ${rankingHtml()}
       <h4 class="evt-section-title" style="font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:22px 0 10px;">
@@ -1170,6 +1177,29 @@
     a.click();
     URL.revokeObjectURL(a.href);
   }
+
+  // A score typed in the ranking is saved when you leave the box or press Enter.
+  document.addEventListener("change", async (e) => {
+    const box = e.target.closest("[data-jd-quick]");
+    if (!box || !jd) return;
+    const uid = box.dataset.jdQuick, raw = box.value.trim();
+    const value = raw === "" ? null : Number(raw);
+    if (value != null && !(Number.isFinite(value) && value >= 0 && value <= jd.max_overall)) {
+      showMsg(`Give a score between 0 and ${jd.max_overall}.`, false); return;
+    }
+    const row = jd.ranking.find((r) => r.uid === uid);
+    try {
+      box.disabled = true;
+      await send("PUT", `/bootcamp/members/${encodeURIComponent(uid)}/score`, { overall: value });
+      const draft = row && jdDraft[row.project_id];
+      if (draft) { if (value == null) delete draft.overall[uid]; else draft.overall[uid] = value; }
+      showMsg(value == null ? `Cleared your score for ${row ? row.name : "them"}.` : `Saved ${value} for ${row ? row.name : "them"}.`, true);
+      await loadJudging();
+    } catch (err) { showMsg(err.message, false); box.disabled = false; }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.closest("[data-jd-quick]")) e.target.blur();
+  });
 
   document.addEventListener("input", (e) => {
     const ov = e.target.closest("[data-jd-overall]");
@@ -1221,7 +1251,7 @@
           if (d.overall[m.uid] != null) overall[m.uid] = d.overall[m.uid];
         });
         await send("PUT", `/bootcamp/projects/${encodeURIComponent(gid)}/score`,
-          { a: d.a, b: d.b, c: d.c, d: d.d, individual, overall, comment: d.comment });
+          { a: d.a, b: d.b, c: d.c, d: d.d, p: d.p, individual, overall, comment: d.comment });
         delete jdDraft[gid];
         showMsg(`Saved your scores for ${g.name}.`, true);
         await loadJudging();

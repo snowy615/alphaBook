@@ -1649,12 +1649,12 @@ async def cancel_presentation(project_id: str, user: User = Depends(require_read
 # once on the team criteria (A–D) and gives each member an individual bonus
 # (E). Per Analyst:
 #
-#     team score       = A + B × (1 + D) + C
-#     individual score = team score + E
+#     team score       = A + B × (1 + D) + C + P     (P: presentation delivery)
+#     individual score = team score + E               (max 15)
 #
 # Instead, an Analyst may give a member an overall score out of OVERALL_MAX
-# (15, above the rubric's 13, so a strong yes can count for more than any
-# rubric score): it replaces the rubric for that member, from that Analyst. A sheet
+# (15), from the scoring form or straight from the ranking: it replaces the
+# rubric for that member, from that Analyst. A sheet
 # can be all overall scores with A–D left blank.
 #
 # A person's score is the average of the scores every Analyst gave them. One
@@ -1679,6 +1679,8 @@ RUBRIC = {
     "d": ((0.25, 0.5, 1), "Depth of understanding",
           "Mostly from the Q&A: do they understand their method, implementation and results, and can they "
           "explain decisions and limitations without leaning on AI-generated explanations?"),
+    "p": ((0, 0.5, 1, 1.5, 2), "Presentation delivery",
+          "Was the presentation smooth and well structured?"),
 }
 BONUS_VALUES = (0, 0.5, 1, 1.5, 2)
 OVERALL_MAX = 15
@@ -1687,7 +1689,7 @@ BONUS_HELP = ("For exceptional contribution, initiative or technical understandi
 
 
 def team_score(s: Dict[str, Any]) -> float:
-    return float(s["a"]) + float(s["b"]) * (1 + float(s["d"])) + float(s["c"])
+    return float(s["a"]) + float(s["b"]) * (1 + float(s["d"])) + float(s["c"]) + float(s["p"])
 
 
 def has_rubric(s: Dict[str, Any]) -> bool:
@@ -1779,16 +1781,19 @@ async def judging(user: User = Depends(require_editor)):
             "id": pid, "name": p.get("name") or "", "slot": slot, "slot_label": labels.get(slot, ""),
             "members": [{"uid": u, "name": roster.get(u, {}).get("name", "(no longer in the Bootcamp)")}
                         for u in p.get("members") or []],
-            "mine": {k: own.get(k) for k in ("a", "b", "c", "d", "individual", "overall", "comment")} if own else None,
+            "mine": {k: own.get(k) for k in (*RUBRIC, "individual", "overall", "comment")} if own else None,
             **table["groups"][pid],
         })
     groups.sort(key=lambda g: (order.get(g["slot"], 999), g["name"].lower()))
+    ranking = table["ranking"]
+    for r in ranking:                      # the overall score you gave each person, to edit in the ranking
+        r["my_overall"] = ((mine.get(r["project_id"]) or {}).get("overall") or {}).get(r["uid"]) if r["project_id"] else None
     return {"rubric": [{"key": k, "label": v[1], "help": v[2], "values": list(v[0])} for k, v in RUBRIC.items()],
             "bonus": {"values": list(BONUS_VALUES), "help": BONUS_HELP},
-            "formula": "Team = A + B × (1 + D) + C · Individual = Team + E",
+            "formula": "Team = A + B × (1 + D) + C + P · Individual = Team + E",
             "max_team": team_score({k: max(v[0]) for k, v in RUBRIC.items()}), "max_individual": max_individual(),
             "max_overall": OVERALL_MAX,
-            "groups": groups, "ranking": table["ranking"], "me": uid,
+            "groups": groups, "ranking": ranking, "me": uid,
             "counts": {d: sum(1 for r in table["ranking"] if r["decision"] == d) for d in DECISION_VALUES}}
 
 
@@ -1797,6 +1802,7 @@ class ScoreIn(BaseModel):
     b: Optional[float] = None
     c: Optional[float] = None
     d: Optional[float] = None
+    p: Optional[float] = None
     individual: Dict[str, float] = Field(default_factory=dict)
     overall: Dict[str, Optional[float]] = Field(default_factory=dict)
     comment: str = ""
@@ -1812,7 +1818,7 @@ async def score_project(project_id: str, req: ScoreIn, user: User = Depends(requ
     sheet: Dict[str, Any] = {}
     given = [k for k in RUBRIC if getattr(req, k) is not None]
     if given and len(given) < len(RUBRIC):
-        raise HTTPException(400, "Pick all of A, B, C and D, or leave them all blank and give overall scores")
+        raise HTTPException(400, "Pick all of A, B, C, D and P, or leave them all blank and give overall scores")
     for key, (allowed, label, _) in RUBRIC.items():
         value = getattr(req, key)
         if value is not None and value not in allowed:
@@ -1832,7 +1838,7 @@ async def score_project(project_id: str, req: ScoreIn, user: User = Depends(requ
                 raise HTTPException(400, f"An overall score is out of {top:g}: give one between 0 and {top:g}")
             overall[uid] = round(float(whole), 2)
     if not has_rubric(sheet) and not overall:
-        raise HTTPException(400, "Pick A, B, C and D, or give at least one overall score")
+        raise HTTPException(400, "Pick A, B, C, D and P, or give at least one overall score")
     comment = (req.comment or "").strip()
     if len(comment) > COMMENT_MAX:
         raise HTTPException(400, f"Keep the comment under {COMMENT_MAX:,} characters")
@@ -1852,6 +1858,39 @@ async def withdraw_score(project_id: str, user: User = Depends(require_editor)):
         raise HTTPException(404, "You haven't scored this group")
     await ref.delete()
     return {"ok": True}
+
+
+class OverallIn(BaseModel):
+    overall: Optional[float] = None      # out of OVERALL_MAX, or None to clear
+
+
+@router.put("/members/{member_uid}/score")
+async def score_member(member_uid: str, req: OverallIn, user: User = Depends(require_editor)):
+    """Give one person an overall score (or clear it), straight from the
+    ranking. It goes on your sheet for their group, beside any rubric scores."""
+    if req.overall is not None and not 0 <= req.overall <= OVERALL_MAX:
+        raise HTTPException(400, f"Give a score between 0 and {OVERALL_MAX:g}")
+    projects = await _all_projects()
+    pid = next((p for p, g in projects.items() if member_uid in (g.get("members") or [])), None)
+    if pid is None:
+        raise HTTPException(400, "They aren't in a group, so there's nothing to score them on yet")
+    analyst = str(user.id)
+    ref = db_module.db.collection(SCORES).document(_score_id(pid, analyst))
+    snap = await ref.get()
+    sheet = (snap.to_dict() or {}) if snap.exists else {
+        **{k: None for k in RUBRIC}, "individual": {}, "comment": "", "project_id": pid, "analyst_id": analyst}
+    overall = dict(sheet.get("overall") or {})
+    if req.overall is None:
+        overall.pop(member_uid, None)
+    else:
+        overall[member_uid] = round(float(req.overall), 2)
+    sheet.update({"overall": overall, "analyst_name": await _name_of(user), "updated_at": _now()})
+    if not has_rubric(sheet) and not overall:
+        if snap.exists:
+            await ref.delete()           # nothing left on the sheet
+    else:
+        await ref.set(sheet)
+    return {"ok": True, "overall": overall.get(member_uid), "score": sheet_score(sheet, member_uid)}
 
 
 class DecisionIn(BaseModel):
