@@ -1014,8 +1014,234 @@
     } catch (err) { showMsg(err.message, false); sel.disabled = false; sel.value = ""; }
   });
 
+  // ── Judging (Analysts only) ──────────────────────────────────────────────
+  // Each Analyst scores a group once on the team criteria and gives each
+  // member a bonus; a person's score is the average over the Analysts who
+  // scored their group. Accept / reject is only a flag for now.
+  let jd = null;
+  const jdOpen = new Set();
+  const jdDraft = {};            // group id -> unsaved scores
+  const fmt = (n) => n == null ? "—" : (Math.round(n * 100) / 100).toString();
+  const teamOf = (s) => s.a == null || s.b == null || s.c == null || s.d == null ? null : s.a + s.b * (1 + s.d) + s.c;
+  const picked = (s) => ["a", "b", "c", "d"].filter((k) => s[k] != null).length;
+  // One member's score on this sheet: an overall score if given, else the rubric.
+  const memberScore = (s, uid) => {
+    const o = s.overall[uid];
+    if (o != null) return o;
+    const t = teamOf(s);
+    return t == null ? null : t + (s.individual[uid] ?? 0);
+  };
+  const scoreLabel = (score, overall) => score == null ? "—"
+    : overall ? `${fmt(score)} / ${fmt(jd.max_overall)} (overall)` : `${fmt(score)} / ${fmt(jd.max_individual)}`;
+  // Why the sheet can't be saved yet, or "" if it can.
+  const blocker = (s) => {
+    const n = picked(s), overalls = Object.values(s.overall).filter((v) => v != null).length;
+    if (n > 0 && n < 4) return "Pick all of A–D, or clear them and give overall scores.";
+    if (n === 0 && !overalls) return "Pick A–D, or give an overall score.";
+    return "";
+  };
+
+  function scoreDraft(g) {
+    if (!jdDraft[g.id]) {
+      const m = g.mine || {};
+      jdDraft[g.id] = { a: m.a ?? null, b: m.b ?? null, c: m.c ?? null, d: m.d ?? null,
+        individual: { ...(m.individual || {}) }, overall: { ...(m.overall || {}) }, comment: m.comment || "" };
+    }
+    return jdDraft[g.id];
+  }
+
+  function seg(values, current, attrs) {
+    return `<div class="bc-tabs bc-jd-seg" role="group">${values.map((v) =>
+      `<button type="button" class="bc-tab${current === v ? " is-on" : ""}" data-jd="pick" data-v="${v}" ${attrs}
+        aria-pressed="${current === v}">${v}</button>`).join("")}</div>`;
+  }
+
+  function flagButtons(uid) {
+    const r = jd.ranking.find((x) => x.uid === uid) || {};
+    const tip = r.decision ? `${r.decision === "accept" ? "Accepted" : "Rejected"} by ${esc(r.decided_by)}. Click again to clear.` : "";
+    return `<span class="bc-jd-flags">
+      <button type="button" class="bc-jd-flag is-accept${r.decision === "accept" ? " is-on" : ""}" data-jd="flag" data-uid="${esc(uid)}" data-v="accept"
+        title="${tip || "Flag to accept"}" aria-pressed="${r.decision === "accept"}">Accept</button>
+      <button type="button" class="bc-jd-flag is-reject${r.decision === "reject" ? " is-on" : ""}" data-jd="flag" data-uid="${esc(uid)}" data-v="reject"
+        title="${tip || "Flag to reject"}" aria-pressed="${r.decision === "reject"}">Reject</button></span>`;
+  }
+
+  function rankingHtml() {
+    const rows = jd.ranking;
+    const undecided = rows.length - jd.counts.accept - jd.counts.reject;
+    return `<div class="card bc-jd-head">
+        <div class="bc-pj-top"><h3>Ranking</h3>
+          <span class="bc-meta">${jd.counts.accept} accept · ${jd.counts.reject} reject · ${undecided} undecided</span>
+          <button class="btn ghost" data-jd="csv" type="button">Download CSV</button></div>
+        <p class="bc-hint">Each person's score is the average of the scores Analysts gave them. Accept and reject are
+          flags only: nothing happens to anyone's account until decisions are released.</p>
+        <div class="bc-jd-scroll"><table class="bc-jd-rank"><thead><tr>
+          <th class="num">#</th><th>Name</th><th class="bc-jd-hide-sm">Group</th>          <th class="num bc-jd-hide-sm">Team</th><th class="num bc-jd-hide-sm">Bonus</th><th class="num">Score</th><th>Flag</th>
+        </tr></thead><tbody>${rows.map((r) => `
+          <tr class="${r.decision ? `is-${r.decision}` : ""}">
+            <td class="num">${r.rank ?? "—"}</td>
+            <td>${esc(r.name)}</td>
+            <td class="bc-jd-hide-sm">${esc(r.project) || '<span class="msp-muted">no group</span>'}</td>
+            <td class="num bc-jd-hide-sm">${fmt(r.team)}</td>
+            <td class="num bc-jd-hide-sm">${fmt(r.bonus)}</td>
+            <td class="num bc-jd-score">${fmt(r.score)}</td>
+            <td>${flagButtons(r.uid)}</td>
+          </tr>`).join("")}</tbody></table></div></div>`;
+  }
+
+  function memberRowHtml(g, d, m) {
+    const e = d.individual[m.uid] ?? 0;
+    const o = d.overall[m.uid];
+    const score = memberScore(d, m.uid);
+    return `<div class="bc-jd-member"><span class="bc-jd-member-name">${esc(m.name)}</span>
+      <span class="bc-jd-member-tools">
+        <span class="bc-jd-member-label">E</span>${seg(jd.bonus.values, e, `data-id="${esc(g.id)}" data-uid="${esc(m.uid)}"`)}
+        <label class="bc-jd-overall"><span class="bc-jd-member-label">or overall</span>
+          <input class="msp-input" type="number" min="0" max="${jd.max_overall}" step="0.5" inputmode="decimal"
+            data-jd-overall="${esc(g.id)}" data-uid="${esc(m.uid)}" value="${o == null ? "" : o}" placeholder="/ ${fmt(jd.max_overall)}"
+            aria-label="Overall score for ${esc(m.name)} out of ${fmt(jd.max_overall)}"></label>
+        <span class="bc-jd-member-score" id="jds-${esc(g.id)}-${esc(m.uid)}">${scoreLabel(score, o != null)}</span>
+        ${flagButtons(m.uid)}
+      </span></div>`;
+  }
+
+  function groupHtml(g) {
+    const open = jdOpen.has(g.id);
+    const d = scoreDraft(g);
+    const team = teamOf(d);
+    const stop = blocker(d);
+    const head = `<button type="button" class="bc-jd-group-top" data-jd="open" data-id="${esc(g.id)}" aria-expanded="${open}">
+        <h3>${esc(g.name)}</h3>
+        ${g.slot_label ? `<span class="bc-meta">${esc(g.slot_label)}</span>` : '<span class="bc-meta">no slot</span>'}
+        <span class="bc-jd-pill${g.mine ? " is-done" : ""}">${g.mine ? "You've scored" : "Not scored by you"}</span>
+        <span aria-hidden="true">${open ? "▾" : "▸"}</span></button>`;
+    if (!open) return `<article class="card bc-jd-group">${head}</article>`;
+    const crit = jd.rubric.map((r) => `
+      <div class="bc-jd-crit"><div class="bc-jd-crit-top"><strong>${r.key.toUpperCase()}. ${esc(r.label)}</strong>
+        ${seg(r.values, d[r.key], `data-id="${esc(g.id)}" data-k="${r.key}"`)}</div>
+        <p class="bc-jd-crit-help">${esc(r.help)}</p></div>`).join("");
+    return `<article class="card bc-jd-group">${head}<div class="bc-jd-body">
+      ${crit}
+      <div class="bc-jd-total"><span>Your team score: <strong>${fmt(team)}</strong> / ${fmt(jd.max_team)}</span>
+        <span class="msp-muted">${esc(jd.formula)}</span></div>
+      <div class="bc-pj-sub">Members</div>
+      <p class="bc-jd-crit-help" style="margin-bottom:4px;"><strong>E. Individual contribution bonus:</strong> ${esc(jd.bonus.help)}
+        Or skip the rubric for someone and give an overall score out of ${fmt(jd.max_overall)}: it's used instead of their rubric score.
+        Click a picked button again to clear it.</p>
+      ${g.members.map((m) => memberRowHtml(g, d, m)).join("")}
+      <label class="bc-pj-sub" for="jdc-${esc(g.id)}" style="display:block;margin-top:12px;">Notes (only Analysts see them)</label>
+      <textarea class="msp-input" id="jdc-${esc(g.id)}" data-jd-comment="${esc(g.id)}" maxlength="2000" rows="3"
+        placeholder="What stood out, questions from the Q&A…">${esc(d.comment)}</textarea>
+      <div class="bc-actions" style="margin-top:10px;">
+        <button class="btn primary" data-jd="save" data-id="${esc(g.id)}" ${stop ? "disabled" : ""}>${g.mine ? "Update my scores" : "Save my scores"}</button>
+        ${g.mine ? `<button class="btn ghost" data-jd="withdraw" data-id="${esc(g.id)}">Withdraw my scores</button>` : ""}
+        <span class="bc-meta" id="jdb-${esc(g.id)}">${esc(stop)}</span>
+      </div></div></article>`;
+  }
+
+  function drawJudging() {
+    const scored = jd.groups.filter((g) => g.mine).length;
+    $("#judgingView").innerHTML = `<div class="card bc-jd-head"><h3>Mini-project pitch judging</h3>
+        <p class="bc-hint">15-minute presentation and 5-minute Q&A. Score each group once on A–D, then give each member
+          a bonus (E), or give anyone an overall score out of ${fmt(jd.max_overall)} instead. Every Analyst scores
+          separately and the scores are averaged. Members can't see any of this.</p>
+        <p class="bc-jd-formula">${esc(jd.formula)} · rubric max ${fmt(jd.max_individual)} · overall scores out of ${fmt(jd.max_overall)}</p>
+        <p class="bc-meta" style="margin:6px 0 0;">You've scored ${scored} of ${jd.groups.length} groups.</p></div>
+      ${rankingHtml()}
+      <h4 class="evt-section-title" style="font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:22px 0 10px;">
+        Groups, in presentation order</h4>
+      ${jd.groups.map(groupHtml).join("") || '<p class="bc-empty">No groups yet.</p>'}`;
+  }
+
+  async function loadJudging() {
+    try { jd = await api("/bootcamp/judging"); } catch (err) {
+      $("#judgingView").innerHTML = `<p class="bc-empty">Couldn't load judging: ${esc(err.message)}</p>`; return;
+    }
+    drawJudging();
+  }
+
+  function judgingCsv() {
+    const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+    const lines = [["Rank", "Name", "Email", "Group", "Team", "Bonus", "Score", "Flag"].join(",")];
+    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.project, r.team, r.bonus, r.score, r.decision].map(q).join(",")));
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+    a.download = "bootcamp-ranking.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  document.addEventListener("input", (e) => {
+    const ov = e.target.closest("[data-jd-overall]");
+    if (ov && jd) {
+      const g = jd.groups.find((x) => x.id === ov.dataset.jdOverall);
+      if (!g) return;
+      const d = scoreDraft(g), raw = ov.value.trim(), uid = ov.dataset.uid;
+      const v = raw === "" ? null : Number(raw);
+      d.overall[uid] = v != null && Number.isFinite(v) && v >= 0 && v <= jd.max_overall ? v : null;
+      if (raw !== "" && d.overall[uid] == null) ov.setCustomValidity(`Between 0 and ${jd.max_overall}`); else ov.setCustomValidity("");
+      const score = memberScore(d, uid);
+      const out = document.getElementById(`jds-${g.id}-${uid}`);
+      if (out) out.textContent = scoreLabel(score, d.overall[uid] != null);
+      const stop = blocker(d);
+      const btn = document.querySelector(`[data-jd="save"][data-id="${CSS.escape(g.id)}"]`);
+      if (btn) btn.disabled = !!stop;
+      const why = document.getElementById(`jdb-${g.id}`);
+      if (why) why.textContent = stop;
+      return;
+    }
+    const box = e.target.closest("[data-jd-comment]");
+    if (box && jd) {
+      const g = jd.groups.find((x) => x.id === box.dataset.jdComment);
+      if (g) scoreDraft(g).comment = box.value;
+    }
+  });
+
+  document.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-jd]");
+    if (!b || !jd) return;
+    const act = b.dataset.jd, gid = b.dataset.id;
+    const g = gid ? jd.groups.find((x) => x.id === gid) : null;
+    if (act === "open") { jdOpen.has(gid) ? jdOpen.delete(gid) : jdOpen.add(gid); drawJudging(); return; }
+    if (act === "csv") { judgingCsv(); return; }
+    if (act === "pick" && g) {
+      const d = scoreDraft(g), v = Number(b.dataset.v);
+      if (b.dataset.uid) d.individual[b.dataset.uid] = d.individual[b.dataset.uid] === v ? 0 : v;
+      else d[b.dataset.k] = d[b.dataset.k] === v ? null : v;
+      drawJudging();
+      return;
+    }
+    try {
+      if (act === "save" && g) {
+        const d = scoreDraft(g);
+        b.disabled = true;
+        const individual = {}, overall = {};
+        g.members.forEach((m) => {
+          individual[m.uid] = d.individual[m.uid] ?? 0;
+          if (d.overall[m.uid] != null) overall[m.uid] = d.overall[m.uid];
+        });
+        await send("PUT", `/bootcamp/projects/${encodeURIComponent(gid)}/score`,
+          { a: d.a, b: d.b, c: d.c, d: d.d, individual, overall, comment: d.comment });
+        delete jdDraft[gid];
+        showMsg(`Saved your scores for ${g.name}.`, true);
+        await loadJudging();
+      } else if (act === "withdraw" && g) {
+        if (!confirm(`Take your scores for ${g.name} out of the averages?`)) return;
+        await api(`/bootcamp/projects/${encodeURIComponent(gid)}/score`, { method: "DELETE" });
+        delete jdDraft[gid];
+        showMsg(`Withdrew your scores for ${g.name}.`, true);
+        await loadJudging();
+      } else if (act === "flag") {
+        const row = jd.ranking.find((r) => r.uid === b.dataset.uid);
+        const next = row && row.decision === b.dataset.v ? null : b.dataset.v;
+        await send("PUT", `/bootcamp/decisions/${encodeURIComponent(b.dataset.uid)}`, { decision: next });
+        await loadJudging();
+      }
+    } catch (err) { showMsg(err.message, false); b.disabled = false; }
+  });
+
   // Posts / Attendance / Group projects, remembered in the address.
-  const VIEWS = { posts: "#postsView", attendance: "#attendanceView", projects: "#projectsView" };
+  const VIEWS = { posts: "#postsView", attendance: "#attendanceView", projects: "#projectsView", judging: "#judgingView" };
   function showView(view) {
     for (const [name, sel] of Object.entries(VIEWS)) $(sel).classList.toggle("hidden", name !== view);
     document.querySelectorAll("#mainTabs [data-view]").forEach((b) => {
@@ -1023,6 +1249,7 @@
     });
     if (view === "attendance") loadAttendance();
     if (view === "projects") loadProjects();
+    if (view === "judging") loadJudging();
     history.replaceState(null, "", view === "posts" ? location.pathname : `#${view}`);
   }
   document.querySelectorAll("#mainTabs [data-view]").forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
@@ -1048,9 +1275,10 @@
     if (data.can_edit) $("#lede").textContent = "Post lectures and announcements for the Bootcamp. Members see them here and can download the materials.";
     drawNext();
     drawFeed();
+    $("#judgingTab").classList.toggle("hidden", !data.can_edit);
     $("#mainTabs").classList.remove("hidden");
     const hash = location.hash.slice(1);
-    if (hash in VIEWS && hash !== "posts") showView(hash);
+    if (hash in VIEWS && hash !== "posts" && (hash !== "judging" || data.can_edit)) showView(hash);
   }
   load();
 })();

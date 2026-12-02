@@ -1081,3 +1081,122 @@ class TestPresentations:
         run(bc.cancel_presentation(group, ANALYST))
         sched = _projects(ANALYST)["presentations"]
         assert sched["booked"] == 1 and sched["unbooked"] == ["Group 1"]
+
+
+# ── Judging ─────────────────────────────────────────────────────────────────
+
+ANALYST2 = User(id="an2", username="sara")
+
+
+@pytest.fixture
+def judges(group, campers):
+    campers.collections["users"]["an2"] = {"username": "sara", "full_name": "Sara Bo", "membership": mb.M_QUANT_ANALYST}
+    bc._profile_cache.clear()
+    return group
+
+
+def _score(user, gid, a=2, b=2, c=1, d=0.5, individual=None, overall=None, comment=""):
+    return run(bc.score_project(gid, bc.ScoreIn(a=a, b=b, c=c, d=d, individual=individual or {},
+                                                overall=overall or {}, comment=comment), user))
+
+
+class TestJudging:
+    def test_the_formula(self):
+        assert bc.team_score({"a": 3, "b": 3, "c": 2, "d": 1}) == 11      # A + B × (1 + D) + C
+        assert bc.team_score({"a": 2, "b": 2, "c": 1, "d": 0.5}) == 6
+        assert bc.max_individual() == 13
+
+    def test_one_analyst_scores_a_group_and_its_members(self, judges):
+        out = _score(ANALYST, judges, individual={"bc1": 1.5})
+        assert out["team"] == 6 and out["individual"] == {"bc1": 7.5, "bc2": 6}   # no bonus given means 0
+        ranking = run(bc.judging(ANALYST))["ranking"]
+        top = {r["uid"]: r for r in ranking}
+        assert top["bc1"]["score"] == 7.5 and top["bc1"]["rank"] == 1 and top["bc2"]["rank"] == 2
+        assert top["bc3"]["score"] is None and top["bc3"]["rank"] is None          # not in a group: unranked
+
+    def test_scores_from_several_analysts_are_averaged_and_one_each(self, judges):
+        _score(ANALYST, judges, a=3, b=3, c=2, d=1, individual={"bc1": 2})        # team 11, bc1 13
+        _score(ANALYST2, judges, a=1, b=1, c=0, d=0.25, individual={"bc1": 0})    # team 2.25, bc1 2.25
+        _score(ANALYST2, judges, a=1, b=1, c=0, d=0.25, individual={"bc1": 0})    # saving again replaces, not adds
+        out = run(bc.judging(ANALYST))
+        g = next(x for x in out["groups"] if x["id"] == judges)
+        assert g["team"] == round((11 + 2.25) / 2, 2)
+        assert "judges" not in g and "judge_names" not in g                         # who judged isn't shown
+        bc1 = next(r for r in out["ranking"] if r["uid"] == "bc1")
+        assert bc1["score"] == round((13 + 2.25) / 2, 2)
+        assert g["mine"]["a"] == 3                                                   # your own sheet comes back
+
+    def test_withdrawing_takes_your_scores_out(self, judges):
+        _score(ANALYST, judges)
+        run(bc.withdraw_score(judges, ANALYST))
+        out = run(bc.judging(ANALYST))
+        g = next(x for x in out["groups"] if x["id"] == judges)
+        assert g["mine"] is None and g["team"] is None
+        assert next(r for r in out["ranking"] if r["uid"] == "bc1")["score"] is None
+
+    def test_only_the_rubric_values_are_accepted(self, judges):
+        for bad in ({"a": 4}, {"b": 0}, {"c": 3}, {"d": 0.75}):
+            with pytest.raises(HTTPException) as exc:
+                _score(ANALYST, judges, **bad)
+            assert exc.value.status_code == 400
+        with pytest.raises(HTTPException):
+            _score(ANALYST, judges, individual={"bc1": 3})
+
+    def test_bonuses_for_people_outside_the_group_are_ignored(self, judges):
+        out = _score(ANALYST, judges, individual={"bc3": 2})
+        assert set(out["individual"]) == {"bc1", "bc2"}
+
+    def test_members_cannot_see_or_score(self, judges):
+        import inspect
+        for endpoint in (bc.judging, bc.score_project, bc.withdraw_score, bc.set_decision):
+            assert inspect.signature(endpoint).parameters["user"].default.dependency is bc.require_editor
+        with pytest.raises(HTTPException) as exc:
+            run(bc.require_editor(CAMPER))
+        assert exc.value.status_code == 403
+
+    def test_accept_and_reject_are_flags_that_can_change(self, judges):
+        run(bc.set_decision("bc1", bc.DecisionIn(decision="accept"), ANALYST))
+        run(bc.set_decision("bc2", bc.DecisionIn(decision="reject"), ANALYST2))
+        out = run(bc.judging(ANALYST))
+        flags = {r["uid"]: (r["decision"], r["decided_by"]) for r in out["ranking"]}
+        assert flags["bc1"] == ("accept", "Warren Jin") and flags["bc2"] == ("reject", "Sara Bo")
+        assert out["counts"] == {"accept": 1, "reject": 1}
+        run(bc.set_decision("bc1", bc.DecisionIn(decision="reject"), ANALYST2))   # changed
+        run(bc.set_decision("bc2", bc.DecisionIn(decision=None), ANALYST))        # cleared
+        flags = {r["uid"]: r["decision"] for r in run(bc.judging(ANALYST))["ranking"]}
+        assert flags["bc1"] == "reject" and flags["bc2"] is None
+        assert db_module.db.collections["users"]["bc1"]["membership"] == mb.M_QUANT_BOOTCAMP   # nothing else happens
+        with pytest.raises(HTTPException):
+            run(bc.set_decision("bc1", bc.DecisionIn(decision="maybe"), ANALYST))
+        with pytest.raises(HTTPException) as exc:
+            run(bc.set_decision("nobody", bc.DecisionIn(decision="accept"), ANALYST))
+        assert exc.value.status_code == 404
+
+    def test_ties_share_a_rank(self, judges):
+        _score(ANALYST, judges)                                                       # both members on 6
+        ranks = {r["uid"]: r["rank"] for r in run(bc.judging(ANALYST))["ranking"]}
+        assert ranks["bc1"] == ranks["bc2"] == 1
+
+    def test_an_overall_score_replaces_the_rubric_for_that_member(self, judges):
+        out = _score(ANALYST, judges, individual={"bc1": 2}, overall={"bc1": 12.5})   # rubric team 6
+        assert out["individual"] == {"bc1": 12.5, "bc2": 6}
+        _score(ANALYST2, judges, a=None, b=None, c=None, d=None, overall={"bc1": 3})  # overall only, no rubric
+        rows = {r["uid"]: r for r in run(bc.judging(ANALYST))["ranking"]}
+        assert rows["bc1"]["score"] == round((12.5 + 3) / 2, 2)
+        assert rows["bc2"]["score"] == 6                       # the second sheet gave bc2 nothing, so it doesn't count
+        assert rows["bc1"]["team"] == 6                         # team average only from sheets with the rubric
+        mine = next(g for g in run(bc.judging(ANALYST2))["groups"] if g["id"] == judges)["mine"]
+        assert mine["overall"] == {"bc1": 3} and mine["a"] is None
+
+    def test_an_overall_score_can_go_up_to_15(self, judges):
+        assert _score(ANALYST, judges, overall={"bc1": 15})["individual"]["bc1"] == 15
+        assert run(bc.judging(ANALYST))["max_overall"] == 15
+
+    def test_a_sheet_needs_the_whole_rubric_or_an_overall_score(self, judges):
+        for bad in ({"a": None, "b": None, "c": None, "d": None},                    # nothing at all
+                    {"d": None},                                                     # rubric half done
+                    {"overall": {"bc1": 15.5}},                                      # over the maximum
+                    {"overall": {"bc1": -1}}):
+            with pytest.raises(HTTPException) as exc:
+                _score(ANALYST, judges, **bad)
+            assert exc.value.status_code == 400

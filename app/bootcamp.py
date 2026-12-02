@@ -52,7 +52,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from jose import JWTError, jwt
 from fastapi.templating import Jinja2Templates
 from google.cloud.firestore_v1.base_query import FieldFilter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import db as db_module
 from app import gcal
@@ -1642,3 +1642,232 @@ async def cancel_presentation(project_id: str, user: User = Depends(require_read
             raise HTTPException(400, "This group hasn't booked a slot")
         await ref.update({"presentation": None})
     return {"ok": True}
+
+
+# ── Judging the mini-project pitches ─────────────────────────────────────────
+# Analysts only; members never see any of it. Each Analyst scores a group
+# once on the team criteria (A–D) and gives each member an individual bonus
+# (E). Per Analyst:
+#
+#     team score       = A + B × (1 + D) + C
+#     individual score = team score + E
+#
+# Instead, an Analyst may give a member an overall score out of OVERALL_MAX
+# (15, above the rubric's 13, so a strong yes can count for more than any
+# rubric score): it replaces the rubric for that member, from that Analyst. A sheet
+# can be all overall scores with A–D left blank.
+#
+# A person's score is the average of the scores every Analyst gave them. One
+# document per (group, Analyst), so Analysts never overwrite each other. The
+# accept / reject flag is a note for now: nothing happens to anyone's account
+# when it's set.
+
+SCORES = "bootcamp_scores"
+DECISIONS = "bootcamp_decisions"
+DECISION_VALUES = ("accept", "reject")
+COMMENT_MAX = 2000
+
+# criterion -> (allowed values, label, what it asks)
+RUBRIC = {
+    "a": ((1, 1.5, 2, 2.5, 3), "Quality of results",
+          "Does it work as intended? Are the results meaningful, convincing and supported by evidence? "
+          "Has the team tested and validated the approach?"),
+    "b": ((1, 1.5, 2, 2.5, 3), "Technical sophistication",
+          "How technically challenging is it? Does it show real technical skill beyond AI-generated code?"),
+    "c": ((0, 0.5, 1, 1.5, 2), "Originality",
+          "How creative or original is the idea? Is the approach to the problem interesting?"),
+    "d": ((0.25, 0.5, 1), "Depth of understanding",
+          "Mostly from the Q&A: do they understand their method, implementation and results, and can they "
+          "explain decisions and limitations without leaning on AI-generated explanations?"),
+}
+BONUS_VALUES = (0, 0.5, 1, 1.5, 2)
+OVERALL_MAX = 15
+BONUS_HELP = ("For exceptional contribution, initiative or technical understanding, shown by ownership "
+              "and being able to discuss their work in depth.")
+
+
+def team_score(s: Dict[str, Any]) -> float:
+    return float(s["a"]) + float(s["b"]) * (1 + float(s["d"])) + float(s["c"])
+
+
+def has_rubric(s: Dict[str, Any]) -> bool:
+    return all(s.get(k) is not None for k in RUBRIC)
+
+
+def sheet_score(s: Dict[str, Any], uid: str) -> Optional[float]:
+    """What one Analyst's sheet gives one member: their overall score if the
+    Analyst gave one, else the rubric's team score plus their bonus, else
+    nothing (a sheet of overall scores that left this member out)."""
+    overall = (s.get("overall") or {}).get(uid)
+    if overall is not None:
+        return float(overall)
+    if has_rubric(s):
+        return team_score(s) + float((s.get("individual") or {}).get(uid, 0))
+    return None
+
+
+def max_individual() -> float:
+    top = {k: max(v[0]) for k, v in RUBRIC.items()}
+    return team_score(top) + max(BONUS_VALUES)
+
+
+def _score_id(project_id: str, analyst_id: str) -> str:
+    return f"{project_id}__{analyst_id}"
+
+
+async def _all_scores() -> List[Dict[str, Any]]:
+    return [d.to_dict() or {} for d in await db_module.db.collection(SCORES).get()]
+
+
+async def _decisions() -> Dict[str, Dict[str, Any]]:
+    return {d.id: (d.to_dict() or {}) for d in await db_module.db.collection(DECISIONS).get()}
+
+
+def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, Any]],
+                  roster: Dict[str, Dict[str, str]], decisions: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The averages per group and the ranking of every Bootcamp member."""
+    by_project: Dict[str, List[Dict[str, Any]]] = {}
+    for s in scores:
+        if s.get("project_id") in projects:
+            by_project.setdefault(s["project_id"], []).append(s)
+    mean = lambda xs: round(sum(xs) / len(xs), 2) if xs else None  # noqa: E731
+    groups: Dict[str, Dict[str, Any]] = {}
+    for pid, p in projects.items():
+        groups[pid] = {"team": mean([team_score(s) for s in by_project.get(pid, []) if has_rubric(s)])}
+    group_of = {u: pid for pid, p in projects.items() for u in p.get("members") or []}
+    rows = []
+    for uid, person in roster.items():
+        pid = group_of.get(uid)
+        sheets = by_project.get(pid, []) if pid else []
+        marks = [m for m in (sheet_score(s, uid) for s in sheets) if m is not None]
+        bonuses = [float((s.get("individual") or {}).get(uid, 0)) for s in sheets
+                   if has_rubric(s) and (s.get("overall") or {}).get(uid) is None]
+        d = decisions.get(uid) or {}
+        rows.append({"uid": uid, "name": person["name"], "email": person.get("email", ""),
+                     "project_id": pid, "project": (projects.get(pid) or {}).get("name", "") if pid else "",
+                     "team": groups[pid]["team"] if pid else None,
+                     "bonus": mean(bonuses),
+                     "score": mean(marks),
+                     "decision": d.get("decision"), "decided_by": d.get("by_name") or "",
+                     "decided_at": _iso(d.get("at"))})
+    rows.sort(key=lambda r: (r["score"] is None, -(r["score"] or 0), r["name"].lower()))
+    rank, last = 0, None
+    for i, r in enumerate(rows):
+        if r["score"] is not None and r["score"] != last:
+            rank, last = i + 1, r["score"]
+        r["rank"] = rank if r["score"] is not None else None
+    return {"groups": groups, "ranking": rows}
+
+
+@router.get("/judging")
+async def judging(user: User = Depends(require_editor)):
+    """Everything an Analyst needs to judge: the rubric, the groups in
+    presentation order with your own scores, and the ranking."""
+    uid = str(user.id)
+    projects = {pid: p for pid, p in (await _all_projects()).items() if p.get("members")}
+    roster = await _roster()
+    scores = await _all_scores()
+    table = judging_table(projects, scores, roster, await _decisions())
+    mine = {s["project_id"]: s for s in scores if s.get("analyst_id") == uid}
+    order = {s["key"]: i for i, s in enumerate(presentation_slots())}
+    labels = {s["key"]: f"{s['day_label']}, {s['time']}" for s in presentation_slots()}
+    groups = []
+    for pid, p in projects.items():
+        slot = (p.get("presentation") or {}).get("slot")
+        own = mine.get(pid)
+        groups.append({
+            "id": pid, "name": p.get("name") or "", "slot": slot, "slot_label": labels.get(slot, ""),
+            "members": [{"uid": u, "name": roster.get(u, {}).get("name", "(no longer in the Bootcamp)")}
+                        for u in p.get("members") or []],
+            "mine": {k: own.get(k) for k in ("a", "b", "c", "d", "individual", "overall", "comment")} if own else None,
+            **table["groups"][pid],
+        })
+    groups.sort(key=lambda g: (order.get(g["slot"], 999), g["name"].lower()))
+    return {"rubric": [{"key": k, "label": v[1], "help": v[2], "values": list(v[0])} for k, v in RUBRIC.items()],
+            "bonus": {"values": list(BONUS_VALUES), "help": BONUS_HELP},
+            "formula": "Team = A + B × (1 + D) + C · Individual = Team + E",
+            "max_team": team_score({k: max(v[0]) for k, v in RUBRIC.items()}), "max_individual": max_individual(),
+            "max_overall": OVERALL_MAX,
+            "groups": groups, "ranking": table["ranking"], "me": uid,
+            "counts": {d: sum(1 for r in table["ranking"] if r["decision"] == d) for d in DECISION_VALUES}}
+
+
+class ScoreIn(BaseModel):
+    a: Optional[float] = None
+    b: Optional[float] = None
+    c: Optional[float] = None
+    d: Optional[float] = None
+    individual: Dict[str, float] = Field(default_factory=dict)
+    overall: Dict[str, Optional[float]] = Field(default_factory=dict)
+    comment: str = ""
+
+
+@router.put("/projects/{project_id}/score")
+async def score_project(project_id: str, req: ScoreIn, user: User = Depends(require_editor)):
+    """Save (or change) your scores for a group and its members."""
+    _, project = await _load_project(project_id)
+    members = list(project.get("members") or [])
+    if not members:
+        raise HTTPException(400, "This group has nobody in it to score")
+    sheet: Dict[str, Any] = {}
+    given = [k for k in RUBRIC if getattr(req, k) is not None]
+    if given and len(given) < len(RUBRIC):
+        raise HTTPException(400, "Pick all of A, B, C and D, or leave them all blank and give overall scores")
+    for key, (allowed, label, _) in RUBRIC.items():
+        value = getattr(req, key)
+        if value is not None and value not in allowed:
+            raise HTTPException(400, f"{label}: pick one of {', '.join(f'{v:g}' for v in allowed)}")
+        sheet[key] = value
+    individual: Dict[str, float] = {}
+    overall: Dict[str, float] = {}
+    top = OVERALL_MAX
+    for uid in members:
+        bonus = req.individual.get(uid, 0)
+        if bonus not in BONUS_VALUES:
+            raise HTTPException(400, f"Individual bonus: pick one of {', '.join(f'{v:g}' for v in BONUS_VALUES)}")
+        individual[uid] = bonus
+        whole = req.overall.get(uid)
+        if whole is not None:
+            if not 0 <= whole <= top:
+                raise HTTPException(400, f"An overall score is out of {top:g}: give one between 0 and {top:g}")
+            overall[uid] = round(float(whole), 2)
+    if not has_rubric(sheet) and not overall:
+        raise HTTPException(400, "Pick A, B, C and D, or give at least one overall score")
+    comment = (req.comment or "").strip()
+    if len(comment) > COMMENT_MAX:
+        raise HTTPException(400, f"Keep the comment under {COMMENT_MAX:,} characters")
+    analyst = str(user.id)
+    doc = {**sheet, "individual": individual, "overall": overall, "comment": comment, "project_id": project_id,
+           "analyst_id": analyst, "analyst_name": await _name_of(user), "updated_at": _now()}
+    await db_module.db.collection(SCORES).document(_score_id(project_id, analyst)).set(doc)
+    return {"ok": True, "team": team_score(sheet) if has_rubric(sheet) else None,
+            "individual": {u: sheet_score(doc, u) for u in members}}
+
+
+@router.delete("/projects/{project_id}/score")
+async def withdraw_score(project_id: str, user: User = Depends(require_editor)):
+    """Take your scores for a group back out of the averages."""
+    ref = db_module.db.collection(SCORES).document(_score_id(project_id, str(user.id)))
+    if not (await ref.get()).exists:
+        raise HTTPException(404, "You haven't scored this group")
+    await ref.delete()
+    return {"ok": True}
+
+
+class DecisionIn(BaseModel):
+    decision: Optional[str] = None       # "accept", "reject", or None to clear
+
+
+@router.put("/decisions/{member_uid}")
+async def set_decision(member_uid: str, req: DecisionIn, user: User = Depends(require_editor)):
+    """Flag a member accept or reject (or clear it). Only a flag for now."""
+    if req.decision is not None and req.decision not in DECISION_VALUES:
+        raise HTTPException(400, "Choose accept or reject")
+    if member_uid not in await _roster():
+        raise HTTPException(404, "That person isn't in the Bootcamp")
+    ref = db_module.db.collection(DECISIONS).document(member_uid)
+    if req.decision is None:
+        await ref.delete()
+    else:
+        await ref.set({"decision": req.decision, "by": str(user.id), "by_name": await _name_of(user), "at": _now()})
+    return {"ok": True, "decision": req.decision}

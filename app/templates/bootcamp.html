@@ -67,6 +67,43 @@
 
     /* Attendance */
     .bc-main-tabs { margin-bottom: 18px; }
+    .bc-jd-head { padding: 14px 18px; margin-bottom: 18px; }
+    .bc-jd-head h3 { margin: 0 0 4px; }
+    .bc-jd-formula { font-variant-numeric: tabular-nums; font-weight: 600; margin: 6px 0 0; }
+    .bc-jd-rank { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+    .bc-jd-rank th, .bc-jd-rank td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    .bc-jd-rank th { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .bc-jd-rank td.num, .bc-jd-rank th.num { text-align: right; }
+    .bc-jd-rank tr.is-accept td { background: color-mix(in srgb, var(--green) 10%, transparent); }
+    .bc-jd-rank tr.is-reject td { background: color-mix(in srgb, var(--red) 9%, transparent); }
+    .bc-jd-score { font-weight: 700; }
+    .bc-jd-flags { display: inline-flex; gap: 4px; white-space: nowrap; }
+    .bc-jd-flag { font: inherit; font-size: 12.5px; padding: 3px 9px; border: 1px solid var(--border-strong); background: transparent; color: var(--muted); cursor: pointer; }
+    .bc-jd-flag.is-accept.is-on { background: var(--green); border-color: var(--green); color: #fff; }
+    .bc-jd-flag.is-reject.is-on { background: var(--red); border-color: var(--red); color: #fff; }
+    .bc-jd-scroll { overflow-x: auto; }
+    .bc-jd-group { margin-bottom: 12px; }
+    .bc-jd-group-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 16px; cursor: pointer; width: 100%; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
+    .bc-jd-group-top h3 { margin: 0; font-size: 16px; flex: 1; min-width: 180px; }
+    .bc-jd-pill { font-size: 12px; padding: 2px 8px; border: 1px solid var(--border-strong); color: var(--muted); white-space: nowrap; }
+    .bc-jd-pill.is-done { border-color: var(--green); color: var(--green); }
+    .bc-jd-body { padding: 4px 16px 16px; border-top: 1px solid var(--border); }
+    .bc-jd-crit { padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .bc-jd-crit-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; }
+    .bc-jd-crit-help { font-size: 12.5px; color: var(--muted); margin: 4px 0 0; line-height: 1.45; }
+    .bc-jd-seg { margin: 0; }
+    .bc-jd-seg .bc-tab { min-width: 40px; font-variant-numeric: tabular-nums; }
+    .bc-jd-total { display: flex; gap: 18px; flex-wrap: wrap; padding: 10px 0; font-variant-numeric: tabular-nums; }
+    .bc-jd-total strong { font-size: 18px; color: var(--brand); }
+    .bc-jd-member { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--border); }
+    .bc-jd-member-name { font-weight: 600; min-width: 140px; }
+    .bc-jd-member-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .bc-jd-member-label { font-size: 12px; color: var(--muted); }
+    .bc-jd-overall { display: inline-flex; align-items: center; gap: 6px; }
+    .bc-jd-overall input { width: 78px; margin: 0; padding: 5px 8px; }
+    .bc-jd-overall input:invalid { border-color: var(--red); }
+    .bc-jd-member-score { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; min-width: 110px; text-align: right; }
+    @media (max-width: 640px) { .bc-jd-hide-sm { display: none; } }
     .bc-main-tabs .bc-tab { font-size: 14.5px; padding: 8px 20px; }
     .bc-att-me { display: grid; grid-template-columns: auto 1fr; gap: 6px 22px; align-items: center; padding: 18px 20px; margin-bottom: 14px; }
     .bc-pct { font-size: 44px; font-weight: 800; line-height: 1; color: var(--brand); font-variant-numeric: tabular-nums; }
@@ -234,10 +271,12 @@
       <button type="button" class="bc-tab is-on" data-view="posts" role="tab" aria-selected="true">Posts</button>
       <button type="button" class="bc-tab" data-view="attendance" role="tab" aria-selected="false">Attendance</button>
       <button type="button" class="bc-tab" data-view="projects" role="tab" aria-selected="false">Group projects</button>
+      <button type="button" class="bc-tab hidden" data-view="judging" role="tab" aria-selected="false" id="judgingTab">Judging</button>
     </div>
 
     <div id="attendanceView" class="hidden"><p class="bc-empty">Loading…</p></div>
     <div id="projectsView" class="hidden"><p class="bc-empty">Loading…</p></div>
+    <div id="judgingView" class="hidden"><p class="bc-empty">Loading…</p></div>
 
     <div id="postsView">
     <!-- Analysts only: write a post -->
@@ -278,7 +317,7 @@
   </div>
 
   <script src="/static/availability.js?v=3"></script>
-  <script src="/static/bootcamp.js?v=13"></script>
+  <script src="/static/bootcamp.js?v=16"></script>
 </body>
 
 </html>
