@@ -1791,6 +1791,11 @@ async def judging(user: User = Depends(require_editor)):
     attendance = attendance_percents(registers)
     table = judging_table(projects, scores, roster, decisions, attendance)
     mine = {s["project_id"]: s for s in scores if s.get("analyst_id") == uid}
+    # Other Analysts' notes on each group, oldest first, without names (who judged stays hidden).
+    notes: Dict[str, List[str]] = {}
+    for s in sorted(scores, key=lambda s: _iso(s.get("updated_at")) or ""):
+        if s.get("analyst_id") != uid and (s.get("comment") or "").strip():
+            notes.setdefault(s.get("project_id"), []).append(s["comment"].strip())
     order = {s["key"]: i for i, s in enumerate(presentation_slots())}
     labels = {s["key"]: f"{s['day_label']}, {s['time']}" for s in presentation_slots()}
     groups = []
@@ -1803,6 +1808,7 @@ async def judging(user: User = Depends(require_editor)):
                          "attendance": attendance.get(u)}
                         for u in p.get("members") or []],
             "mine": {k: own.get(k) for k in (*RUBRIC, "individual", "overall", "comment")} if own else None,
+            "notes": notes.get(pid, []),
             **table["groups"][pid],
         })
     groups.sort(key=lambda g: (order.get(g["slot"], 999), g["name"].lower()))

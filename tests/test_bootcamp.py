@@ -1135,6 +1135,16 @@ class TestJudging:
         assert bc1["score"] == round((13 + 2.25) / 2, 2)
         assert g["mine"]["a"] == 3                                                   # your own sheet comes back
 
+    def test_analysts_see_each_others_notes_without_names(self, judges):
+        _score(ANALYST, judges, comment="Great Q&A")
+        _score(ANALYST2, judges, comment="  Slides were rushed  ")
+        mine = next(x for x in run(bc.judging(ANALYST))["groups"] if x["id"] == judges)
+        assert mine["notes"] == ["Slides were rushed"] and mine["mine"]["comment"] == "Great Q&A"
+        theirs = next(x for x in run(bc.judging(ANALYST2))["groups"] if x["id"] == judges)
+        assert theirs["notes"] == ["Great Q&A"]
+        _score(ANALYST2, judges, comment="")                                         # an empty note isn't listed
+        assert next(x for x in run(bc.judging(ANALYST))["groups"] if x["id"] == judges)["notes"] == []
+
     def test_withdrawing_takes_your_scores_out(self, judges):
         _score(ANALYST, judges)
         run(bc.withdraw_score(judges, ANALYST))

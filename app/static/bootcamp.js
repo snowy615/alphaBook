@@ -1139,7 +1139,9 @@
         Or skip the rubric for someone and give an overall score out of ${fmt(jd.max_overall)}: it's used instead of their rubric score.
         Click a picked button again to clear it.</p>
       ${g.members.map((m) => memberRowHtml(g, d, m)).join("")}
-      <label class="bc-pj-sub" for="jdc-${esc(g.id)}" style="display:block;margin-top:12px;">Notes (only Analysts see them)</label>
+      ${(g.notes || []).length ? `<div class="bc-pj-sub" style="margin-top:12px;">Other Analysts' notes</div>
+        <ul class="bc-jd-notes">${g.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      <label class="bc-pj-sub" for="jdc-${esc(g.id)}" style="display:block;margin-top:12px;">Your notes (every Analyst sees them, without your name)</label>
       <textarea class="msp-input" id="jdc-${esc(g.id)}" data-jd-comment="${esc(g.id)}" maxlength="2000" rows="3"
         placeholder="What stood out, questions from the Q&A…">${esc(d.comment)}</textarea>
       <div class="bc-actions" style="margin-top:10px;">
