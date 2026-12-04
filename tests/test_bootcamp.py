@@ -1109,6 +1109,23 @@ class TestJudging:
         rows = {r["uid"]: r for r in bc.judging_table({}, [], roster, {}, att)["ranking"]}
         assert (rows["u1"]["attendance"], rows["u2"]["attendance"], rows["u3"]["attendance"]) == (90, 0, None)
 
+    def test_final_score_weights_pitch_attendance_and_extra_credit(self):
+        ivan = "tB95jV4gTBefIDC3Zod2SRYVkmX2"
+        assert bc.final_score(15, 100, "x") == 95                     # 85 + 10, no extra credit
+        assert bc.final_score(15, 100, ivan) == 100
+        assert bc.final_score(7.5, 50, "x") == 47.5                   # 42.5 + 5
+        assert bc.final_score(12, None, "x") == 68                    # no attendance marked counts as 0
+        assert bc.final_score(None, 100, ivan) is None                # no pitch score: unranked
+        assert set(bc.EXTRA_CREDIT.values()) == {"Ivan Bakhturin", "Fraser de Rivaz"}
+
+    def test_the_ranking_is_by_final_score(self):
+        roster = {"u1": {"name": "A", "email": ""}, "u2": {"name": "B", "email": ""}}
+        projects = {"g": {"name": "G", "members": ["u1", "u2"]}}
+        sheet = {"project_id": "g", "analyst_id": "an", "overall": {"u1": 10, "u2": 9.5}}
+        rows = bc.judging_table(projects, [sheet], roster, {}, {"u1": 20, "u2": 100})["ranking"]
+        # u1: 85*10/15 + 2 = 58.7; u2: 85*9.5/15 + 10 = 63.8, so the better attender ranks first
+        assert [(r["uid"], r["final"], r["rank"]) for r in rows] == [("u2", 63.8, 1), ("u1", 58.7, 2)]
+
     def test_the_formula(self):
         assert bc.team_score({"a": 3, "b": 3, "c": 2, "d": 1, "p": 2}) == 13      # A + B × (1 + D) + C + P
         assert bc.team_score({"a": 2, "b": 2, "c": 1, "d": 0.5, "p": 0}) == 6

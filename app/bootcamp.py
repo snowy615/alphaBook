@@ -1731,6 +1731,24 @@ async def _decisions() -> Dict[str, Dict[str, Any]]:
     return {d.id: (d.to_dict() or {}) for d in await db_module.db.collection(DECISIONS).get()}
 
 
+# The final ranking score, out of 100: 85% the pitch score (out of OVERALL_MAX),
+# 10% attendance, and 5% given in full only to the people in EXTRA_CREDIT.
+FINAL_WEIGHTS = {"pitch": 0.85, "attendance": 0.10, "extra": 0.05}
+EXTRA_CREDIT = {
+    "tB95jV4gTBefIDC3Zod2SRYVkmX2": "Ivan Bakhturin",
+    "T9qcd6AKruXdqMNpwIpoBgUwJiL2": "Fraser de Rivaz",
+}
+
+
+def final_score(pitch: Optional[float], attendance: Optional[int], uid: str) -> Optional[float]:
+    """Out of 100. None until they have a pitch score; no attendance marked counts as 0."""
+    if pitch is None:
+        return None
+    w = FINAL_WEIGHTS
+    return round(100 * (w["pitch"] * pitch / OVERALL_MAX + w["attendance"] * (attendance or 0) / 100
+                        + w["extra"] * (uid in EXTRA_CREDIT)), 1)
+
+
 def attendance_percents(registers: Dict[str, Dict[str, str]]) -> Dict[str, Optional[int]]:
     """uid -> attendance percentage (None until a session counts), from the registers."""
     per: Dict[str, Dict[str, str]] = {}
@@ -1768,15 +1786,17 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
                      "bonus": mean(bonuses),
                      "score": mean(marks),
                      "attendance": attendance.get(uid),
+                     "extra": uid in EXTRA_CREDIT,
+                     "final": final_score(mean(marks), attendance.get(uid), uid),
                      "decision": d.get("decision"),
                      "decided_by": (d.get("by_name") or "") if d.get("decision") else "",
                      "decided_at": _iso(d.get("at")) if d.get("decision") else None})
-    rows.sort(key=lambda r: (r["score"] is None, -(r["score"] or 0), r["name"].lower()))
+    rows.sort(key=lambda r: (r["final"] is None, -(r["final"] or 0), r["name"].lower()))
     rank, last = 0, None
     for i, r in enumerate(rows):
-        if r["score"] is not None and r["score"] != last:
-            rank, last = i + 1, r["score"]
-        r["rank"] = rank if r["score"] is not None else None
+        if r["final"] is not None and r["final"] != last:
+            rank, last = i + 1, r["final"]
+        r["rank"] = rank if r["final"] is not None else None
     return {"groups": groups, "ranking": rows}
 
 
@@ -1820,6 +1840,7 @@ async def judging(user: User = Depends(require_editor)):
             "formula": "Team = A + B × (1 + D) + C + P · Individual = Team + E",
             "max_team": team_score({k: max(v[0]) for k, v in RUBRIC.items()}), "max_individual": max_individual(),
             "max_overall": OVERALL_MAX,
+            "weights": FINAL_WEIGHTS,
             "groups": groups, "ranking": ranking, "me": uid,
             "counts": {d: sum(1 for r in table["ranking"] if r["decision"] == d) for d in DECISION_VALUES}}
 

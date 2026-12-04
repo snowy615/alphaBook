@@ -1077,19 +1077,22 @@
         <div class="bc-pj-top"><h3>Ranking</h3>
           <span class="bc-meta">${jd.counts.accept} accept · ${jd.counts.reject} reject · ${undecided} undecided</span>
           <button class="btn ghost" data-jd="csv" type="button">Download CSV</button></div>
-        <p class="bc-hint">Each person's score is the average of the scores Analysts gave them. Type a number in
+        <p class="bc-hint">Ranked by <strong>Final</strong> (out of 100): ${Math.round(jd.weights.pitch * 100)}% pitch,
+          ${Math.round(jd.weights.attendance * 100)}% attendance and ${Math.round(jd.weights.extra * 100)}% extra credit (marked ★).
+          Pitch is the average of the scores Analysts gave them, out of ${fmt(jd.max_overall)}. Type a number in
           <strong>Your score</strong> (out of ${fmt(jd.max_overall)}) to score someone directly: it replaces your rubric
           score for them. Accept and reject are flags only: nothing happens to anyone's account until decisions are released.</p>
         <div class="bc-jd-scroll"><table class="bc-jd-rank"><thead><tr>
-          <th class="num">#</th><th>Name</th><th class="bc-jd-hide-sm">Group</th>          <th class="num bc-jd-hide-sm">Team</th><th class="num bc-jd-hide-sm">Bonus</th><th class="num">Score</th><th class="num">Your score</th><th>Flag</th>
+          <th class="num">#</th><th>Name</th><th class="bc-jd-hide-sm">Group</th>          <th class="num bc-jd-hide-sm">Team</th><th class="num bc-jd-hide-sm">Bonus</th><th class="num">Pitch</th><th class="num">Final</th><th class="num">Your score</th><th>Flag</th>
         </tr></thead><tbody>${rows.map((r) => `
           <tr class="${r.decision ? `is-${r.decision}` : ""}">
             <td class="num">${r.rank ?? "—"}</td>
-            <td>${esc(r.name)}${attTag(r.attendance)}</td>
+            <td>${esc(r.name)}${attTag(r.attendance)}${r.extra ? ' <span class="bc-jd-star" title="Extra credit">★</span>' : ""}</td>
             <td class="bc-jd-hide-sm">${esc(r.project) || '<span class="msp-muted">no group</span>'}</td>
             <td class="num bc-jd-hide-sm">${fmt(r.team)}</td>
             <td class="num bc-jd-hide-sm">${fmt(r.bonus)}</td>
-            <td class="num bc-jd-score">${fmt(r.score)}</td>
+            <td class="num">${fmt(r.score)}</td>
+            <td class="num bc-jd-score">${fmt(r.final)}</td>
             <td class="num">${r.project_id ? `<input class="msp-input bc-jd-quick" type="number" min="0" max="${jd.max_overall}" step="0.5"
                 inputmode="decimal" data-jd-quick="${esc(r.uid)}" value="${r.my_overall == null ? "" : r.my_overall}" placeholder="/ ${fmt(jd.max_overall)}"
                 aria-label="Your overall score for ${esc(r.name)} out of ${fmt(jd.max_overall)}"
@@ -1203,8 +1206,8 @@
 
   function judgingCsv() {
     const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
-    const lines = [["Rank", "Name", "Email", "Attendance %", "Group", "Team", "Bonus", "Score", "Flag"].join(",")];
-    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.attendance, r.project, r.team, r.bonus, r.score, r.decision].map(q).join(",")));
+    const lines = [["Rank", "Name", "Email", "Attendance %", "Extra credit", "Group", "Team", "Bonus", "Pitch", "Final", "Flag"].join(",")];
+    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.attendance, r.extra ? "yes" : "", r.project, r.team, r.bonus, r.score, r.final, r.decision].map(q).join(",")));
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
     a.download = "bootcamp-ranking.csv";
