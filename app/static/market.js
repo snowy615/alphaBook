@@ -235,6 +235,6 @@
     initAuthUI();
     updatePrices();
     updateSources();
-    setInterval(updatePrices, 3000);
-    setInterval(updateSources, 20000);
+    pollEvery(updatePrices, 3000, { hiddenMs: 30000 });
+    pollEvery(updateSources, 20000, { hiddenMs: 60000 });
 })();

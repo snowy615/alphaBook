@@ -56,7 +56,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
-from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import scores
 from app.auth import current_user, current_user_for_polling
@@ -634,16 +634,9 @@ def _state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
 
 # ── Persistence helpers ───────────────────────────────────────────────────────
 
-async def _load(game_id: str) -> Tuple[Any, dict]:
-    ref = db_module.db.collection(COLLECTION).document(game_id)
-    doc = await ref.get()
-    if not doc.exists:
-        raise HTTPException(404, "Desk not found")
-    return ref, (doc.to_dict() or {})
-
-
-async def _save(ref, game: dict) -> None:
-    await ref.set(game)
+# Desks live in app/live.py's store (memory first, one change at a time per
+# desk, Firestore written in the background). See docs/LIVE_GAMES.md.
+store = live.LiveStore(COLLECTION, missing="Desk not found")
 
 
 # ── Session-end scoring ───────────────────────────────────────────────────────
@@ -744,7 +737,7 @@ async def rules_page(request: Request):
 
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
-    await _load(game_id)
+    await store.get(game_id)
     return templates.TemplateResponse("dark_pool_game.html", {
         "request": request, "app_name": "AlphaBook", "game_id": game_id,
     })
@@ -769,183 +762,174 @@ async def create_game(user: User = Depends(current_user)):
         "created_at": dt.datetime.utcnow(),
         "scored": False,
     }
-    await db_module.db.collection(COLLECTION).document(game_id).set(game)
+    await store.create(game, game_id)
     return {"ok": True, "game_id": game_id, "join_code": game["join_code"]}
 
 
 @router.post("/join")
 async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     code = (req.join_code or "").strip().upper()
-    docs = await db_module.db.collection(COLLECTION) \
-        .where("join_code", "==", code).where("status", "==", "lobby").limit(1).get()
-    if not docs:
+    game_id = await store.find("join_code", code, status="lobby") if code else None
+    if not game_id:
         raise HTTPException(404, "No desk waiting on that code")
-
-    doc = docs[0]
-    game = doc.to_dict() or {}
     uid = str(user.id)
-
-    if _desk(game, uid):
-        return {"ok": True, "game_id": doc.id}
-    if len(_desks(game)) >= MAX_DESKS:
-        raise HTTPException(400, f"That desk is full ({MAX_DESKS} seats)")
-
-    game["desks"].append({"user_id": uid, "username": user.username,
-                           "chips": STARTING_CAPITAL, "bankrupt": False})
-    await doc.reference.set(game)
-    return {"ok": True, "game_id": doc.id}
+    async with store.edit(game_id) as game:
+        if _desk(game, uid):
+            return {"ok": True, "game_id": game_id}
+        if game.get("status") != "lobby":
+            raise HTTPException(400, "That desk has already started")
+        if len(_desks(game)) >= MAX_DESKS:
+            raise HTTPException(400, f"That desk is full ({MAX_DESKS} seats)")
+        game["desks"].append({"user_id": uid, "username": user.username,
+                               "chips": STARTING_CAPITAL, "bankrupt": False})
+    return {"ok": True, "game_id": game_id}
 
 
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    _require_host(game, user)
-    if game["status"] != "lobby":
-        return {"ok": True, "status": game["status"]}
-    if len(_desks(game)) < MIN_DESKS:
-        raise HTTPException(400, f"Dark Pool needs at least {MIN_DESKS} desks")
+    async with store.edit(game_id) as game:
+        _require_host(game, user)
+        if game["status"] != "lobby":
+            return {"ok": True, "status": game["status"]}
+        if len(_desks(game)) < MIN_DESKS:
+            raise HTTPException(400, f"Dark Pool needs at least {MIN_DESKS} desks")
 
-    game["status"] = "playing"
-    game["started_at"] = dt.datetime.utcnow()
-    _start_print(game)
-    await _save(ref, game)
-    return {"ok": True, "status": "playing"}
+        game["status"] = "playing"
+        game["started_at"] = dt.datetime.utcnow()
+        _start_print(game)
+        return {"ok": True, "status": "playing"}
 
 
 # ── Play ──────────────────────────────────────────────────────────────────────
 
 @router.post("/game/{game_id}/checkpoint")
 async def submit_checkpoint(game_id: str, req: CheckpointRequest, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    hand = game.get("hand")
-    uid = str(user.id)
-    if not hand:
-        raise HTTPException(400, "No print in progress")
-    cp = hand.get("pending_checkpoint")
-    if not cp or cp["user_id"] != uid:
-        raise HTTPException(400, "Nothing is waiting on your read right now")
-    if cp["submitted"]:
-        raise HTTPException(400, "Already submitted for this decision")
+    async with store.edit(game_id) as game:
+        hand = game.get("hand")
+        uid = str(user.id)
+        if not hand:
+            raise HTTPException(400, "No print in progress")
+        cp = hand.get("pending_checkpoint")
+        if not cp or cp["user_id"] != uid:
+            raise HTTPException(400, "Nothing is waiting on your read right now")
+        if cp["submitted"]:
+            raise HTTPException(400, "Already submitted for this decision")
 
-    lo, hi = min(req.ci_low, req.ci_high), max(req.ci_low, req.ci_high)
-    if not (0 <= req.est_prob <= 100 and 0 <= lo <= 100 and 0 <= hi <= 100):
-        raise HTTPException(400, "Estimates must be between 0 and 100")
+        lo, hi = min(req.ci_low, req.ci_high), max(req.ci_low, req.ci_high)
+        if not (0 <= req.est_prob <= 100 and 0 <= lo <= 100 and 0 <= hi <= 100):
+            raise HTTPException(400, "Estimates must be between 0 and 100")
 
-    cp.update({"est_prob": req.est_prob, "ci_low": lo, "ci_high": hi, "est_ev": req.est_ev})
-    result = _score_checkpoint(cp)
-    cp["submitted"] = True
-    cp["result"] = {**result, "true_prob_pct": round(cp["true_prob"] * 100, 1),
-                    "true_ev_call": round(cp["true_ev_call"], 1)}
+        cp.update({"est_prob": req.est_prob, "ci_low": lo, "ci_high": hi, "est_ev": req.est_ev})
+        result = _score_checkpoint(cp)
+        cp["submitted"] = True
+        cp["result"] = {**result, "true_prob_pct": round(cp["true_prob"] * 100, 1),
+                        "true_ev_call": round(cp["true_ev_call"], 1)}
 
-    await _save(ref, game)
-    return {"ok": True, "result": cp["result"]}
+        return {"ok": True, "result": cp["result"]}
 
 
 @router.post("/game/{game_id}/act")
 async def act(game_id: str, req: ActRequest, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    hand = game.get("hand")
-    uid = str(user.id)
-    if not hand or hand["stage"] == "showdown":
-        raise HTTPException(400, "No decision pending")
-    if hand.get("turn_id") != uid:
-        raise HTTPException(400, "It isn't your turn")
+    async with store.edit(game_id) as game:
+        hand = game.get("hand")
+        uid = str(user.id)
+        if not hand or hand["stage"] == "showdown":
+            raise HTTPException(400, "No decision pending")
+        if hand.get("turn_id") != uid:
+            raise HTTPException(400, "It isn't your turn")
 
-    cp = hand.get("pending_checkpoint")
-    to_call = hand["current_bet"] - hand["committed"].get(uid, 0)
-    if to_call > 0 and (not cp or cp["user_id"] != uid or not cp["submitted"]):
-        raise HTTPException(400, "Submit your read before acting")
+        cp = hand.get("pending_checkpoint")
+        to_call = hand["current_bet"] - hand["committed"].get(uid, 0)
+        if to_call > 0 and (not cp or cp["user_id"] != uid or not cp["submitted"]):
+            raise HTTPException(400, "Submit your read before acting")
 
-    d = _desk(game, uid)
-    action = req.action
+        d = _desk(game, uid)
+        action = req.action
 
-    if action == "fold":
-        hand["folded"].append(uid)
-        hand["acted"].append(uid)
-        _log(game, f"{d['username']} folds.")
+        if action == "fold":
+            hand["folded"].append(uid)
+            hand["acted"].append(uid)
+            _log(game, f"{d['username']} folds.")
 
-    elif action == "check":
-        if to_call > 0:
-            raise HTTPException(400, "There's a bet to you — call, raise, or fold")
-        hand["acted"].append(uid)
-        _log(game, f"{d['username']} checks.")
+        elif action == "check":
+            if to_call > 0:
+                raise HTTPException(400, "There's a bet to you — call, raise, or fold")
+            hand["acted"].append(uid)
+            _log(game, f"{d['username']} checks.")
 
-    elif action == "call":
-        if to_call <= 0:
-            raise HTTPException(400, "Nothing to call — check instead")
-        pay = min(to_call, int(d["chips"]))
-        d["chips"] -= pay
-        hand["committed"][uid] = hand["committed"].get(uid, 0) + pay
-        if d["chips"] <= 0:
-            hand["all_in"].append(uid)
-        hand["acted"].append(uid)
-        _log(game, f"{d['username']} calls ${pay}.")
+        elif action == "call":
+            if to_call <= 0:
+                raise HTTPException(400, "Nothing to call — check instead")
+            pay = min(to_call, int(d["chips"]))
+            d["chips"] -= pay
+            hand["committed"][uid] = hand["committed"].get(uid, 0) + pay
+            if d["chips"] <= 0:
+                hand["all_in"].append(uid)
+            hand["acted"].append(uid)
+            _log(game, f"{d['username']} calls ${pay}.")
 
-    elif action == "raise":
-        limit = _desk_limit(game, hand)
-        new_total = req.amount
-        if new_total is None:
-            raise HTTPException(400, "Specify the new total bet")
-        min_legal = hand["current_bet"] + max(hand["min_raise"], ANTE)
-        if new_total > limit:
-            raise HTTPException(400, f"The desk limit caps the bet at ${limit} this print")
-        if new_total < min(min_legal, limit):
-            raise HTTPException(400, f"Minimum raise is to ${min(min_legal, limit)}")
-        already = hand["committed"].get(uid, 0)
-        pay = new_total - already
-        if pay > int(d["chips"]):
-            raise HTTPException(400, "You don't have that many chips")
-        d["chips"] -= pay
-        hand["committed"][uid] = new_total
-        hand["min_raise"] = new_total - hand["current_bet"]
-        hand["current_bet"] = new_total
-        if d["chips"] <= 0:
-            hand["all_in"].append(uid)
-        hand["acted"] = [uid]
-        _log(game, f"{d['username']} raises to ${new_total}.")
+        elif action == "raise":
+            limit = _desk_limit(game, hand)
+            new_total = req.amount
+            if new_total is None:
+                raise HTTPException(400, "Specify the new total bet")
+            min_legal = hand["current_bet"] + max(hand["min_raise"], ANTE)
+            if new_total > limit:
+                raise HTTPException(400, f"The desk limit caps the bet at ${limit} this print")
+            if new_total < min(min_legal, limit):
+                raise HTTPException(400, f"Minimum raise is to ${min(min_legal, limit)}")
+            already = hand["committed"].get(uid, 0)
+            pay = new_total - already
+            if pay > int(d["chips"]):
+                raise HTTPException(400, "You don't have that many chips")
+            d["chips"] -= pay
+            hand["committed"][uid] = new_total
+            hand["min_raise"] = new_total - hand["current_bet"]
+            hand["current_bet"] = new_total
+            if d["chips"] <= 0:
+                hand["all_in"].append(uid)
+            hand["acted"] = [uid]
+            _log(game, f"{d['username']} raises to ${new_total}.")
 
-    else:
-        raise HTTPException(400, "Unknown action")
+        else:
+            raise HTTPException(400, "Unknown action")
 
-    if cp and cp["user_id"] == uid and cp["submitted"]:
-        entry = {**cp, "action": action, "user_id": uid, "print_no": hand["print_no"],
-                  "rationality_break": cp["result"]["implied_action"] == "fold" and action in ("call", "raise")}
-        hand["checkpoint_log"].append(entry)
-        game.setdefault("session_log", []).append({
-            **cp["result"], "action": action, "user_id": uid, "print_no": hand["print_no"],
-            "stage": cp["stage"], "true_prob": cp["true_prob"], "est_ev": cp["est_ev"],
-            "ci_low": cp["ci_low"], "ci_high": cp["ci_high"],
-            "rationality_break": entry["rationality_break"],
-        })
-    hand["pending_checkpoint"] = None
+        if cp and cp["user_id"] == uid and cp["submitted"]:
+            entry = {**cp, "action": action, "user_id": uid, "print_no": hand["print_no"],
+                      "rationality_break": cp["result"]["implied_action"] == "fold" and action in ("call", "raise")}
+            hand["checkpoint_log"].append(entry)
+            game.setdefault("session_log", []).append({
+                **cp["result"], "action": action, "user_id": uid, "print_no": hand["print_no"],
+                "stage": cp["stage"], "true_prob": cp["true_prob"], "est_ev": cp["est_ev"],
+                "ci_low": cp["ci_low"], "ci_high": cp["ci_high"],
+                "rationality_break": entry["rationality_break"],
+            })
+        hand["pending_checkpoint"] = None
 
-    _advance_to_actionable(game)
-    if game["hand"]["stage"] != "showdown":
-        _maybe_open_checkpoint(game)
-    # A finished print stays visible (board, reveal, winners) until the host
-    # deals the next one via /next-print — nobody should have the showdown
-    # snapped away from under them the instant it resolves.
+        _advance_to_actionable(game)
+        if game["hand"]["stage"] != "showdown":
+            _maybe_open_checkpoint(game)
+        # A finished print stays visible (board, reveal, winners) until the host
+        # deals the next one via /next-print — nobody should have the showdown
+        # snapped away from under them the instant it resolves.
 
-    await _save(ref, game)
-    return {"ok": True}
+        return {"ok": True}
 
 
 @router.post("/game/{game_id}/next-print")
 async def next_print(game_id: str, user: User = Depends(current_user)):
     """Host manually advances past a finished print's recap."""
-    ref, game = await _load(game_id)
-    _require_host(game, user)
-    hand = game.get("hand")
-    if not hand or hand["stage"] != "showdown":
-        raise HTTPException(400, "The current print isn't finished yet")
-    _maybe_advance_print(game)
-    if game["status"] == "finished":
-        await _finish_session(game, game_id)
-    await _save(ref, game)
-    return {"ok": True, "status": game["status"]}
+    async with store.edit(game_id) as game:
+        _require_host(game, user)
+        hand = game.get("hand")
+        if not hand or hand["stage"] != "showdown":
+            raise HTTPException(400, "The current print isn't finished yet")
+        _maybe_advance_print(game)
+        if game["status"] == "finished":
+            await _finish_session(game, game_id)
+        return {"ok": True, "status": game["status"]}
 
 
 @router.get("/game/{game_id}/state")
 async def state(game_id: str, user: User = Depends(current_user_for_polling)):
-    ref, game = await _load(game_id)
-    return _state_view(game, game_id, user)
+    return _state_view(await store.get(game_id), game_id, user)       # memory: no lock, no database

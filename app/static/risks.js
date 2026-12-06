@@ -117,7 +117,7 @@
     }
 
     loadOpen();
-    setInterval(loadOpen, 5000);
+    pollEvery(loadOpen, 5000, { hiddenMs: 30000 });
   }
 
   // ── Round page ────────────────────────────────────────────────────────

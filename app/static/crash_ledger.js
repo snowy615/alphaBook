@@ -488,6 +488,8 @@
       try {
         state = await api(`/crash-ledger/room/${room.room_id}/state`);
       } catch (err) {
+        // A busy or unreachable server: keep the room and try again (pollEvery backs off).
+        if (err.status !== 403 && err.status !== 404) return false;
         showMsg(err.message);
         stopRoomPoll();
         return;

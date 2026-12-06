@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from firebase_admin import auth as fb_auth
 from app import db as db_module
+from app import live
 from app import gcal
 from app import mailer
 from app import membership as mb
@@ -509,45 +510,51 @@ async def _get_game_doc(game_type: str, game_id: str):
     return doc_ref
 
 
+async def _update_game(game_type: str, game_id: str, changes: dict) -> None:
+    """Live games are kept in memory (app/live.py): change them through their
+    store so the copy there doesn't overwrite this. Others go straight to
+    Firestore."""
+    coll_name = _collection_for(game_type)
+    store = live.store_for(coll_name)
+    if store:
+        async with store.edit(game_id) as game:
+            game.update(changes)
+        return
+    doc_ref = await _get_game_doc(game_type, game_id)
+    await doc_ref.update(changes)
+
+
 @router.post("/admin/games/{game_type}/{game_id}/pause")
 async def pause_game_typed(game_type: str, game_id: str, admin: User = Depends(require_admin)):
-    doc_ref = await _get_game_doc(game_type, game_id)
-    await doc_ref.update({"is_paused": True})
+    await _update_game(game_type, game_id, {"is_paused": True})
     return {"ok": True, "id": game_id, "is_paused": True}
 
 
 @router.post("/admin/games/{game_type}/{game_id}/resume")
 async def resume_game_typed(game_type: str, game_id: str, admin: User = Depends(require_admin)):
-    doc_ref = await _get_game_doc(game_type, game_id)
-    await doc_ref.update({"is_paused": False})
+    await _update_game(game_type, game_id, {"is_paused": False})
     return {"ok": True, "id": game_id, "is_paused": False}
 
 
 @router.post("/admin/games/{game_type}/{game_id}/hide")
 async def hide_game_typed(game_type: str, game_id: str, admin: User = Depends(require_admin)):
-    doc_ref = await _get_game_doc(game_type, game_id)
-    await doc_ref.update({"is_visible": False})
+    await _update_game(game_type, game_id, {"is_visible": False})
     return {"ok": True, "id": game_id, "is_visible": False}
 
 
 @router.post("/admin/games/{game_type}/{game_id}/show")
 async def show_game_typed(game_type: str, game_id: str, admin: User = Depends(require_admin)):
-    doc_ref = await _get_game_doc(game_type, game_id)
-    await doc_ref.update({"is_visible": True})
+    await _update_game(game_type, game_id, {"is_visible": True})
     return {"ok": True, "id": game_id, "is_visible": True}
 
 
 @router.delete("/admin/games/{game_type}/{game_id}")
 async def delete_game_typed(game_type: str, game_id: str, admin: User = Depends(require_admin)):
-    doc_ref = await _get_game_doc(game_type, game_id)
     if game_type == "custom":
-        await doc_ref.update({
-            "is_active": False,
-            "updated_at": dt.datetime.utcnow(),
-        })
+        await _update_game(game_type, game_id, {"is_active": False, "updated_at": dt.datetime.utcnow()})
     else:
         # Built-in games use status lifecycle
-        await doc_ref.update({"status": "finished"})
+        await _update_game(game_type, game_id, {"status": "finished"})
     return {"ok": True, "message": "Game deleted"}
 
 

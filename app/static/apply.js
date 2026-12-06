@@ -1462,7 +1462,7 @@
     const wanted = state.status === "oa_active" ? 1000 : 5000;
     if (pollTimer && pollTimer.every === wanted) return;
     if (pollTimer) clearInterval(pollTimer.id);
-    pollTimer = { every: wanted, id: setInterval(refresh, wanted) };
+    pollTimer = { every: wanted, id: pollEvery(refresh, wanted) };   // one request at a time (static/poll.js)
   }
 
   async function refresh() {
@@ -1475,7 +1475,9 @@
       // who was never signed in, which the outer bootstrap below handles by
       // showing the public intro instead of bouncing straight to /login.
       if (err.status === 401) { window.location.href = "/login?next=/apply"; return; }
+      if (err.status === 503 || !err.status) return false;   // busy or offline: poll.js backs off and retries
       flash(err.message, true);
+      return false;
     }
   }
 

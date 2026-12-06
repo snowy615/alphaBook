@@ -24,14 +24,22 @@ jobs:
 
       - name: Deploy to Cloud Run
         run: |
-          # max-instances MUST stay 1: the order book and market-maker bot
-          # live in instance memory, so multiple instances would each serve
-          # a different, conflicting book.
+          # max-instances MUST stay 1: the order book, market-maker bot and
+          # live game tables (app/live.py) live in instance memory, so
+          # multiple instances would each serve different, conflicting state.
+          #
+          # concurrency 800: with one instance, Cloud Run refuses (429)
+          # anything past this many requests at once, page loads and moves
+          # included. The app sheds load itself, polls first, well before
+          # that (app/overload.py: SHED_ALL_AT = 700), so this must stay
+          # above it. The old default of 80 is what turned a busy evening
+          # into a wall of 429s in November 2026.
           gcloud run deploy alphabook-api \
             --source . \
             --region us-central1 \
             --allow-unauthenticated \
             --max-instances 1 \
+            --concurrency 800 \
             --quiet
 
       - name: Deploy to Firebase Hosting

@@ -15,6 +15,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import scores
 from app.auth import current_user, current_user_for_polling
@@ -87,6 +88,11 @@ class AssignTeamRequest(BaseModel):
 
 
 # ---- Pages ----
+# Games live in app/live.py's store (memory first, one change at a time per
+# game, Firestore written in the background). See docs/LIVE_GAMES.md.
+store = live.LiveStore("fiveos_games", missing="Game not found")
+
+
 @router.get("", include_in_schema=False)
 async def rules_page(request: Request):
     """5Os rules and join page."""
@@ -99,9 +105,7 @@ async def rules_page(request: Request):
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
     """5Os game page."""
-    doc = await db_module.db.collection("fiveos_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    await store.get(game_id)
     return templates.TemplateResponse("fiveos_game.html", {
         "request": request,
         "app_name": "AlphaBook",
@@ -135,14 +139,12 @@ async def create_game(user: User = Depends(current_user)):
         "player_cards": {},
         "round_medians": {},
         "players": [],
+        "submissions": {},   # {round: {user_id: {est_q1, est_q2, est_q3}}}
         "created_by": str(user.id),
         "created_at": dt.datetime.utcnow(),
     }
-
-    doc_ref = db_module.db.collection("fiveos_games").document()
-    await doc_ref.set(game_data)
-
-    return {"ok": True, "game_id": doc_ref.id, "join_code": join_code}
+    game_id = await store.create(game_data)
+    return {"ok": True, "game_id": game_id, "join_code": join_code}
 
 
 # ---- Player: Join game ----
@@ -150,215 +152,144 @@ async def create_game(user: User = Depends(current_user)):
 async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     """Player joins a 5Os game with a code."""
     code = req.join_code.strip().upper()
-
-    # Find game by code
-    q = db_module.db.collection("fiveos_games").where("join_code", "==", code).where("status", "==", "lobby").limit(1)
-    docs = await q.get()
-    if not docs:
+    game_id = await store.find("join_code", code, status="lobby") if code else None
+    if not game_id:
         raise HTTPException(status_code=404, detail="Game not found or already started")
 
-    doc = docs[0]
-    game_data = doc.to_dict()
-
-    if not game_data.get("is_visible", True):
-        raise HTTPException(status_code=404, detail="Game not found or already started")
-    if game_data.get("is_paused", False):
-        raise HTTPException(status_code=423, detail="Game is paused by admin")
-
-    # Check if already joined
-    for p in game_data.get("players", []):
-        if p["user_id"] == str(user.id):
-            return {"ok": True, "game_id": doc.id, "message": "Already joined"}
-
-    # Add player
-    player_entry = {
-        "user_id": str(user.id),
-        "username": user.username,
-        "team": "",  # Admin assigns later
-    }
-    players = game_data.get("players", [])
-    players.append(player_entry)
-
-    await doc.reference.update({"players": players})
-
-    return {"ok": True, "game_id": doc.id}
+    async with store.edit(game_id) as game_data:
+        if game_data.get("status") != "lobby" or not game_data.get("is_visible", True):
+            raise HTTPException(status_code=404, detail="Game not found or already started")
+        if game_data.get("is_paused", False):
+            raise HTTPException(status_code=423, detail="Game is paused by admin")
+        players = game_data.setdefault("players", [])
+        if any(p["user_id"] == str(user.id) for p in players):
+            return {"ok": True, "game_id": game_id, "message": "Already joined"}
+        players.append({"user_id": str(user.id), "username": user.username, "team": ""})   # host assigns teams
+    return {"ok": True, "game_id": game_id}
 
 
 # ---- Admin: Assign team ----
 @router.post("/game/{game_id}/team")
 async def assign_team(game_id: str, req: AssignTeamRequest, user: User = Depends(current_user)):
     """Admin assigns a player to a team."""
-    doc = await db_module.db.collection("fiveos_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
-
-    game_data = doc.to_dict()
-    _require_host(game_data, user)
-    players = game_data.get("players", [])
-
-    found = False
-    for p in players:
-        if p["user_id"] == req.user_id:
-            p["team"] = req.team.upper()
-            found = True
-            break
-
-    if not found:
-        raise HTTPException(status_code=404, detail="Player not in game")
-
-    await doc.reference.update({"players": players})
+    async with store.edit(game_id) as game_data:
+        _require_host(game_data, user)
+        for p in game_data.get("players", []):
+            if p["user_id"] == req.user_id:
+                p["team"] = req.team.upper()
+                break
+        else:
+            raise HTTPException(status_code=404, detail="Player not in game")
     return {"ok": True}
+
+
+# ---- Submissions ----
+# Kept in the game itself ({round: {user_id: estimates}}) so a poll never has to
+# query for them. Each one is also copied to fiveos_submissions, as before.
+# Games from before that have none in the game: they're read from the
+# collection once and kept.
+
+def _subs(game_data: dict) -> dict:
+    return game_data.get("submissions") or {}
+
+
+async def _with_submissions(game_id: str, game_data: dict) -> dict:
+    if "submissions" in game_data:
+        return game_data
+    docs = await db_module.db.collection("fiveos_submissions").where("game_id", "==", game_id).get()
+    subs: dict = {}
+    for d in docs:
+        sub = d.to_dict() or {}
+        subs.setdefault(str(sub.get("round")), {})[sub.get("user_id")] = {
+            k: sub.get(k, 0) for k in ("est_q1", "est_q2", "est_q3")}
+    async with store.edit(game_id) as game_data:
+        game_data.setdefault("submissions", subs)
+    return game_data
+
+
+def _round_medians(game_data: dict, round_num: int) -> dict:
+    """Median of each estimate submitted in a round."""
+    rnd = list(_subs(game_data).get(str(round_num), {}).values())
+    return {q: statistics.median([s.get(f"est_{q}", 0) for s in rnd]) if rnd else 0 for q in ("q1", "q2", "q3")}
 
 
 # ---- Admin: Advance round ----
 @router.post("/game/{game_id}/advance")
 async def advance_round(game_id: str, user: User = Depends(current_user)):
     """Admin advances the game to the next round or finishes it."""
-    doc = await db_module.db.collection("fiveos_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    await _with_submissions(game_id, await store.get(game_id))
+    async with store.edit(game_id) as game_data:
+        _require_host(game_data, user)
+        status = game_data["status"]
 
-    game_data = doc.to_dict()
-    _require_host(game_data, user)
-    status = game_data["status"]
+        if status == "lobby":
+            next_round = 1
+        elif status.startswith("round_"):
+            current_round = int(status.split("_")[1])
+            # Medians for the round that's ending, before moving on
+            game_data.setdefault("round_medians", {})[str(current_round)] = _round_medians(game_data, current_round)
+            if current_round >= 5:
+                game_data["status"] = "finished"
+                await _record_scores(game_id, game_data)
+                return {"ok": True, "status": "finished"}
+            next_round = current_round + 1
+        elif status == "finished":
+            return {"ok": True, "status": "finished", "message": "Game already ended"}
+        else:
+            raise HTTPException(status_code=400, detail=f"Unknown status: {status}")
 
-    if status == "lobby":
-        next_round = 1
-    elif status.startswith("round_"):
-        current_round = int(status.split("_")[1])
-        # Calculate medians for the ending round before advancing
-        await _compute_round_medians(game_id, current_round, game_data)
-        if current_round >= 5:
-            # Game over
-            await doc.reference.update({"status": "finished"})
-            await _record_scores(game_id, {**game_data, "status": "finished"})
-            return {"ok": True, "status": "finished"}
-        next_round = current_round + 1
-    elif status == "finished":
-        return {"ok": True, "status": "finished", "message": "Game already ended"}
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown status: {status}")
-
-    # Generate player cards for the new round
-    deck_15 = game_data["deck_15"]
-    common_cards = game_data.get("common_cards", {})
-    players = game_data.get("players", [])
-    player_cards = game_data.get("player_cards", {})
-
-    # Build pool excluding common cards so no player gets a common card
-    common_set = set()
-    for rnd_key, cc in common_cards.items():
-        common_set.add((cc["suit"], cc["rank"]))
-    pool = [c for c in deck_15 if (c["suit"], c["rank"]) not in common_set]
-    if not pool:
-        pool = deck_15  # fallback if all 15 are common (shouldn't happen)
-
-    round_cards = {}
-    for p in players:
-        card = random.choice(pool)
-        round_cards[p["user_id"]] = card
-
-    player_cards[str(next_round)] = round_cards
-
-    await doc.reference.update({
-        "status": f"round_{next_round}",
-        "player_cards": player_cards,
-    })
-
+        # Deal each player a card for the new round, never one of the common cards
+        deck_15 = game_data["deck_15"]
+        common_set = {(cc["suit"], cc["rank"]) for cc in game_data.get("common_cards", {}).values()}
+        pool = [c for c in deck_15 if (c["suit"], c["rank"]) not in common_set] or deck_15
+        game_data.setdefault("player_cards", {})[str(next_round)] = {
+            p["user_id"]: random.choice(pool) for p in game_data.get("players", [])}
+        game_data["status"] = f"round_{next_round}"
     return {"ok": True, "status": f"round_{next_round}"}
-
-
-async def _compute_round_medians(game_id: str, round_num: int, game_data: dict):
-    """Compute median of submissions for a round and store it."""
-    # Fetch all submissions for this round
-    q = db_module.db.collection("fiveos_submissions") \
-        .where("game_id", "==", game_id) \
-        .where("round", "==", round_num)
-    docs = await q.get()
-
-    q1_vals, q2_vals, q3_vals = [], [], []
-    for d in docs:
-        s = d.to_dict()
-        q1_vals.append(s.get("est_q1", 0))
-        q2_vals.append(s.get("est_q2", 0))
-        q3_vals.append(s.get("est_q3", 0))
-
-    medians = {
-        "q1": statistics.median(q1_vals) if q1_vals else 0,
-        "q2": statistics.median(q2_vals) if q2_vals else 0,
-        "q3": statistics.median(q3_vals) if q3_vals else 0,
-    }
-
-    # Store medians
-    game_ref = db_module.db.collection("fiveos_games").document(game_id)
-    round_medians = game_data.get("round_medians", {})
-    round_medians[str(round_num)] = medians
-    await game_ref.update({"round_medians": round_medians})
 
 
 # ---- Player: Submit answers ----
 @router.post("/game/{game_id}/submit")
 async def submit_answers(game_id: str, req: SubmitRequest, user: User = Depends(current_user)):
     """Player submits expected values and positions for current round."""
-    doc = await db_module.db.collection("fiveos_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    uid = str(user.id)
+    await _with_submissions(game_id, await store.get(game_id))
+    async with store.edit(game_id) as game_data:
+        if not game_data["status"].startswith("round_"):
+            raise HTTPException(status_code=400, detail="Game is not in an active round")
+        current_round = int(game_data["status"].split("_")[1])
+        if uid not in [p["user_id"] for p in game_data.get("players", [])]:
+            raise HTTPException(status_code=403, detail="You are not in this game")
+        rnd = game_data.setdefault("submissions", {}).setdefault(str(current_round), {})
+        if uid in rnd:
+            raise HTTPException(status_code=400, detail="Already submitted for this round")
+        rnd[uid] = {"est_q1": req.est_q1, "est_q2": req.est_q2, "est_q3": req.est_q3}
 
-    game_data = doc.to_dict()
-
-    # Must be in an active round
-    if not game_data["status"].startswith("round_"):
-        raise HTTPException(status_code=400, detail="Game is not in an active round")
-
-    current_round = int(game_data["status"].split("_")[1])
-
-    # Verify player is in game
-    player_ids = [p["user_id"] for p in game_data.get("players", [])]
-    if str(user.id) not in player_ids:
-        raise HTTPException(status_code=403, detail="You are not in this game")
-
-    # Check for existing submission (prevent double submit)
-    q = db_module.db.collection("fiveos_submissions") \
-        .where("game_id", "==", game_id) \
-        .where("round", "==", current_round) \
-        .where("user_id", "==", str(user.id)) \
-        .limit(1)
-    existing = await q.get()
-    if existing:
-        raise HTTPException(status_code=400, detail="Already submitted for this round")
-
-    submission = {
-        "game_id": game_id,
-        "round": current_round,
-        "user_id": str(user.id),
-        "est_q1": req.est_q1,
-        "est_q2": req.est_q2,
-        "est_q3": req.est_q3,
-    }
-
-    await db_module.db.collection("fiveos_submissions").document().set(submission)
-
+    # The history copy, outside the lock so a round's worth of answers aren't queued behind it.
+    try:
+        await db_module.db.collection("fiveos_submissions").document().set({
+            "game_id": game_id, "round": current_round, "user_id": uid,
+            "est_q1": req.est_q1, "est_q2": req.est_q2, "est_q3": req.est_q3})
+    except Exception:
+        log.warning("5Os: could not copy a submission for game %s to the history", game_id, exc_info=True)
     return {"ok": True}
 
 
 # ---- Game state (polling) ----
 @router.get("/game/{game_id}/state")
 async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
-    """Get current game state for a player."""
-    doc = await db_module.db.collection("fiveos_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
-
-    game_data = doc.to_dict()
+    """Get current game state for a player. From memory: no lock, no database."""
+    game_data = await store.get(game_id)
     uid = str(user.id)
     is_admin = user.is_admin
-    status = game_data["status"]
     players = game_data.get("players", [])
-
-    # Verify participation (unless admin)
-    player_ids = [p["user_id"] for p in players]
-    if uid not in player_ids and not is_admin:
+    if uid not in [p["user_id"] for p in players] and not is_admin:
         raise HTTPException(status_code=403, detail="Not in this game")
+    game_data = await _with_submissions(game_id, game_data)        # once, for a game from before
+    if game_data["status"] == "finished" and "pnl" not in game_data:
+        async with store.edit(game_id) as game_data:               # once, for a game from before
+            game_data.setdefault("pnl", _compute_pnl(game_data))
+    status = game_data["status"]
 
     result = {
         "game_id": game_id,
@@ -371,7 +302,7 @@ async def game_state(game_id: str, user: User = Depends(current_user_for_polling
         "my_cards": {},       # cards shown to this player per round
         "common_cards": {},   # common cards per odd round
         "round_medians": game_data.get("round_medians", {}),
-        "my_submissions": {},
+        "my_submissions": {rnd: dict(by_user[uid]) for rnd, by_user in _subs(game_data).items() if uid in by_user},
     }
 
     # Determine which rounds to show info for
@@ -382,19 +313,13 @@ async def game_state(game_id: str, user: User = Depends(current_user_for_polling
     else:
         current_round = 0
 
-    # Build card info up to current round
     player_cards = game_data.get("player_cards", {})
     common_cards = game_data.get("common_cards", {})
-
     for rnd in range(1, current_round + 1):
         rnd_key = str(rnd)
-
-        # Player's private card for this round
         rnd_cards = player_cards.get(rnd_key, {})
         if uid in rnd_cards:
             result["my_cards"][rnd_key] = rnd_cards[uid]
-
-        # Common card for odd rounds
         if rnd % 2 == 1 and rnd_key in common_cards:
             result["common_cards"][rnd_key] = common_cards[rnd_key]
 
@@ -402,23 +327,11 @@ async def game_state(game_id: str, user: User = Depends(current_user_for_polling
     if is_admin:
         result["all_player_cards"] = player_cards
 
-    # Fetch player's submissions
-    q = db_module.db.collection("fiveos_submissions") \
-        .where("game_id", "==", game_id) \
-        .where("user_id", "==", uid)
-    sub_docs = await q.get()
-    for sd in sub_docs:
-        s = sd.to_dict()
-        result["my_submissions"][str(s["round"])] = {
-            "est_q1": s["est_q1"], "est_q2": s["est_q2"], "est_q3": s["est_q3"],
-        }
-
-    # If game is finished, include actual values and PnL
+    # If game is finished, include actual values and PnL (worked out once, at the end)
     if status == "finished":
         result["actuals"] = compute_actuals(game_data["deck_15"])
         result["deck_15"] = game_data["deck_15"]
-        result["pnl"] = await _compute_pnl(game_id, game_data)
-        # Compute optimal estimates for this user based on their known cards
+        result["pnl"] = game_data.get("pnl")
         result["optimal"] = _compute_optimal_estimates(game_data, uid)
         result["feedback"] = (game_data.get("feedback") or {}).get(uid)
 
@@ -515,19 +428,17 @@ def _compute_optimal_estimates(game_data: dict, user_id: str):
 
 
 async def _record_scores(game_id: str, game_data: dict) -> None:
-    """Rate each player, and write them a note on which estimate let them down."""
+    """Inside store.edit, as the game ends: work out the P&L once, rate each
+    player, and write them a note on which estimate let them down."""
+    game_data["pnl"] = pnl = _compute_pnl(game_data)
     try:
-        pnl = await _compute_pnl(game_id, game_data)
         actuals = compute_actuals(game_data["deck_15"])
-
         # Each player's own submissions, so the coaching can talk about which of
         # the three statistics they misread and in which direction.
-        subs_by_user = {}
-        docs = await db_module.db.collection("fiveos_submissions") \
-            .where("game_id", "==", game_id).get()
-        for d in docs:
-            s = d.to_dict()
-            subs_by_user.setdefault(s["user_id"], []).append(s)
+        subs_by_user: dict = {}
+        for rnd, by_user in _subs(game_data).items():
+            for uid, sub in by_user.items():
+                subs_by_user.setdefault(uid, []).append({"round": int(rnd), "user_id": uid, **sub})
 
         feedback_by_user = {}
         for uid, row in (pnl.get("players") or {}).items():
@@ -547,32 +458,22 @@ async def _record_scores(game_id: str, game_data: dict) -> None:
             {"user_id": uid, "username": row.get("username", ""), "value": float(row.get("pnl", 0.0))}
             for uid, row in (pnl.get("players") or {}).items()
         ])
-
-        await db_module.db.collection("fiveos_games").document(game_id).update(
-            {"feedback": feedback_by_user})
+        game_data["feedback"] = feedback_by_user
     except Exception:
         log.warning("5Os score recording failed for game %s", game_id, exc_info=True)
 
 
-async def _compute_pnl(game_id: str, game_data: dict):
+def _compute_pnl(game_data: dict):
     """Compute PnL for all players with per-round breakdown."""
     actuals = compute_actuals(game_data["deck_15"])
     medians = game_data.get("round_medians", {})
     players = game_data.get("players", [])
 
-    # Fetch all submissions
-    q = db_module.db.collection("fiveos_submissions").where("game_id", "==", game_id)
-    docs = await q.get()
-
-    # Group submissions by user
-    user_subs = {}
-    for d in docs:
-        s = d.to_dict()
-        uid = s["user_id"]
-        rnd = str(s["round"])
-        if uid not in user_subs:
-            user_subs[uid] = {}
-        user_subs[uid][rnd] = s
+    # Submissions by user: {user_id: {round: estimates}}
+    user_subs: dict = {}
+    for rnd, by_user in _subs(game_data).items():
+        for uid, sub in by_user.items():
+            user_subs.setdefault(uid, {})[rnd] = sub
 
     # Calculate PnL per player with per-round breakdown
     player_pnl = {}

@@ -75,7 +75,7 @@ class _DB:
 def db(monkeypatch):
     fake = _DB()
     monkeypatch.setattr(db_module, "db", fake)
-    ax._locks.clear()
+    ax.store.clear()
     return fake
 
 

@@ -147,7 +147,12 @@ async def lifespan(application: FastAPI):
 
     yield  # Application runs here
 
-    # Shutdown
+    # Shutdown: write any live-game changes still on their way to Firestore.
+    from app import live
+    try:
+        await live.flush_all()
+    except Exception as e:
+        log.error("Could not flush live games: %s", e)
     from app.db import close_firestore
     await close_firestore()
     log.info("Firestore connection closed")
@@ -160,17 +165,33 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
-@app.middleware("http")
-async def _static_cache_control(request: Request, call_next):
+class _StaticCacheControl:
     """Force browsers to revalidate static assets (cheap 304s via ETag).
 
     Without an explicit Cache-Control, browsers apply heuristic caching to
     long-unchanged files, so users keep running stale JS after deploys.
+    Plain ASGI, and it only looks at /static/, so polls pay nothing for it.
     """
-    response = await call_next(request)
-    if request.url.path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-cache"
-    return response
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/static/"):
+            return await self.inner(scope, receive, send)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                message = {**message, "headers": headers + [(b"cache-control", b"no-cache")]}
+            await send(message)
+        await self.inner(scope, receive, send_wrapper)
+
+
+app.add_middleware(_StaticCacheControl)
+# Outermost, so an overloaded server turns polls away before doing any work.
+from app.overload import OverloadMiddleware, router as overload_router  # noqa: E402
+app.add_middleware(OverloadMiddleware)
 
 DEFAULT_SYMBOLS: List[str] = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA"]
 TOP_DEPTH: int = 10
@@ -1009,6 +1030,7 @@ async def _broadcast(symbol: str, payload: dict):
 app.include_router(auth_router)
 app.include_router(me_router)
 app.include_router(admin.router)
+app.include_router(overload_router)
 
 from app import files
 app.include_router(files.router)

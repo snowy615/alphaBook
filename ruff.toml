@@ -6,6 +6,8 @@ line-length = 120
 select = [
     "F401",   # unused imports
     "F841",   # unused variables
+    "F821",   # undefined names (a missing import is a crash at run time)
+    "F811",   # a name defined twice
 ]
 ignore = []
 

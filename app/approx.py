@@ -34,7 +34,6 @@ a single instance, so a per-game lock serialises the read-modify-write.
 """
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import math
 import re
@@ -51,8 +50,9 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app import db as db_module
+from app import live
 from app.approx_questions import BANK, BY_ID, CATEGORIES, MODIFIED_BANK, MODIFIED_BY_ID, MODIFIED_CATEGORY
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 router = APIRouter(prefix="/approx", tags=["approx"])
@@ -150,12 +150,6 @@ def factor_label(factor: float) -> str:
             if abs(factor - num / den) < 1e-9:
                 return f"{num}/{den}"
     return _written_out(factor)
-
-_locks: Dict[str, asyncio.Lock] = {}
-
-
-def _lock(game_id: str) -> asyncio.Lock:
-    return _locks.setdefault(game_id, asyncio.Lock())
 
 
 def _now() -> dt.datetime:
@@ -517,19 +511,38 @@ def _maybe_finish(game: dict) -> Optional[str]:
     return None
 
 
-async def _load(game_id: str) -> tuple:
-    ref = db_module.db.collection(COLLECTION).document(game_id)
-    doc = await ref.get()
-    if not doc.exists:
-        raise HTTPException(404, "Game not found")
-    return ref, doc.to_dict() or {}
+# Games live in app/live.py's store: the page polls every couple of seconds,
+# and that's answered from memory; changes go through store.edit one at a time
+# per game and reach Firestore in the background. See docs/LIVE_GAMES.md.
+store = live.LiveStore(COLLECTION, missing="Game not found")
 
 
-async def _close_if_over(ref, game: dict) -> None:
+async def _close_if_over(game: dict) -> None:
+    """Inside store.edit: finish the game if its time is up or every team is done."""
     reason = _maybe_finish(game)
     if reason:
         game.update({"status": FINISHED, "ended_at": _now(), "end_reason": reason})
-        await ref.update({"status": FINISHED, "ended_at": game["ended_at"], "end_reason": reason})
+
+
+async def _close_due(game_id: str) -> None:
+    """Finish the game if it's over, in a change of its own, so a request
+    that is then refused (time's up) still leaves the game closed."""
+    game = await store.get(game_id)
+    if game.get("status") != FINISHED and _maybe_finish(game):
+        async with store.edit(game_id) as game:
+            await _close_if_over(game)
+
+
+async def _find_open(code: str) -> Optional[str]:
+    """The id of a game with this join code that hasn't finished."""
+    for gid, g in store.cached().items():
+        if g.get("join_code") == code and g.get("status") != FINISHED:
+            return gid
+    for d in await db_module.db.collection(COLLECTION).where("join_code", "==", code).get():
+        g = await store.peek(d.id)                    # memory is newer than Firestore
+        if g and g.get("status") != FINISHED:
+            return d.id
+    return None
 
 
 def _is_host(game: dict, user: User) -> bool:
@@ -551,7 +564,7 @@ async def approx_page(request: Request):
 
 @router.get("/game/{game_id}", include_in_schema=False)
 async def approx_game_page(game_id: str, request: Request):
-    await _load(game_id)
+    await store.get(game_id)
     return templates.TemplateResponse("approx_game.html", {"request": request, "app_name": "AlphaBook",
                                                            "game_id": game_id})
 
@@ -699,11 +712,9 @@ async def create_game(req: CreateGame, user: User = Depends(current_user)):
         k = sum(1 for q in questions if _is_interval(q))
         attempts = k + EXTRA_ATTEMPTS if k else 0
 
-    coll = db_module.db.collection(COLLECTION)
     for _ in range(10):
         code = _join_code()
-        if not [d for d in await coll.where("join_code", "==", code).get()
-                if (d.to_dict() or {}).get("status") != FINISHED]:
+        if not await _find_open(code):
             break
     game = {
         "join_code": code, "status": LOBBY, "created_by": str(user.id),
@@ -711,9 +722,8 @@ async def create_game(req: CreateGame, user: User = Depends(current_user)):
         "questions": questions, "duration_s": minutes * 60, "attempts": attempts, "teams": {},
         "mode": req.mode,
     }
-    ref = coll.document()
-    await ref.set(game)
-    return {"ok": True, "game_id": ref.id, "join_code": code}
+    game_id = await store.create(game)
+    return {"ok": True, "game_id": game_id, "join_code": code}
 
 
 class JoinGame(BaseModel):
@@ -725,14 +735,11 @@ class JoinGame(BaseModel):
 async def join_game(req: JoinGame, user: User = Depends(current_user)):
     """Join with the host's code, as a team (named, or by username)."""
     code = (req.join_code or "").strip().upper()
-    docs = [d for d in await db_module.db.collection(COLLECTION).where("join_code", "==", code).get()
-            if (d.to_dict() or {}).get("status") != FINISHED]
-    if not docs:
+    game_id = await _find_open(code) if code else None
+    if not game_id:
         raise HTTPException(404, "No open game with that code")
-    game_id = docs[0].id
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
-        await _close_if_over(ref, game)
+    await _close_due(game_id)
+    async with store.edit(game_id) as game:
         if game["status"] == FINISHED:
             raise HTTPException(400, "That game has finished")
         uid = str(user.id)
@@ -745,34 +752,32 @@ async def join_game(req: JoinGame, user: User = Depends(current_user)):
         if any((t.get("name") or "").lower() == name.lower() for t in teams.values()):
             raise HTTPException(409, f"There's already a team called {name}. Pick another name.")
         teams[uid] = {"name": name, "joined_at": _now(), "submissions": [], "finished": False}
-        await ref.update({"teams": teams})
+        game.update({"teams": teams})
     return {"ok": True, "game_id": game_id}
 
 
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, user: User = Depends(current_user)):
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         if not _is_host(game, user):
             raise HTTPException(403, "Only the host can start the game")
         if game["status"] != LOBBY:
             raise HTTPException(400, "The game has already started")
         if not game.get("teams"):
             raise HTTPException(400, "Wait for at least one team to join")
-        await ref.update({"status": PLAYING, "started_at": _now()})
+        game.update({"status": PLAYING, "started_at": _now()})
     return {"ok": True}
 
 
 @router.post("/game/{game_id}/end")
 async def end_game(game_id: str, user: User = Depends(current_user)):
     """The host can call time early."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         if not _is_host(game, user):
             raise HTTPException(403, "Only the host can end the game")
         if game["status"] == FINISHED:
             return {"ok": True}
-        await ref.update({"status": FINISHED, "ended_at": _now(), "end_reason": "host"})
+        game.update({"status": FINISHED, "ended_at": _now(), "end_reason": "host"})
     return {"ok": True}
 
 
@@ -793,9 +798,8 @@ def _team_or_403(game: dict, user: User) -> dict:
 @router.post("/game/{game_id}/submit")
 async def submit_interval(game_id: str, req: Submission, user: User = Depends(current_user)):
     """Submit [low, high] for one question. Returns the team's new standing."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
-        await _close_if_over(ref, game)
+    await _close_due(game_id)
+    async with store.edit(game_id) as game:
         team = _team_or_403(game, user)
         if game["status"] == LOBBY:
             raise HTTPException(400, "The game hasn't started yet")
@@ -806,8 +810,8 @@ async def submit_interval(game_id: str, req: Submission, user: User = Depends(cu
             raise HTTPException(400, "No such question")
         if _mode(game) == MODIFIED:
             if _is_interval(game["questions"][req.question]):
-                return await _submit_modified_interval(ref, game, team, user, req)
-            return await _submit_answer(ref, game, team, user, req)
+                return await _submit_modified_interval(game, team, user, req)
+            return await _submit_answer(game, team, user, req)
         if team.get("finished"):
             raise HTTPException(400, "You've finished: no more submissions")
         try:
@@ -825,13 +829,13 @@ async def submit_interval(game_id: str, req: Submission, user: User = Depends(cu
             team["finished"] = True          # nothing more they can do
         teams = game["teams"]
         teams[str(user.id)] = team
-        await ref.update({"teams": teams})
+        game.update({"teams": teams})
         game["teams"] = teams
-        await _close_if_over(ref, game)
+        await _close_if_over(game)
     return {"ok": True, "standing": standing(game, team), "status": game["status"]}
 
 
-async def _submit_answer(ref, game: dict, team: dict, user: User, req: Submission) -> dict:
+async def _submit_answer(game: dict, team: dict, user: User, req: Submission) -> dict:
     """The modified mode: one number per question, final once it's in."""
     q = game["questions"][req.question]
     if any(int(s["q"]) == req.question for s in team.get("submissions") or []):
@@ -849,10 +853,10 @@ async def _submit_answer(ref, game: dict, team: dict, user: User, req: Submissio
         raise HTTPException(400, f"Question {req.question + 1} takes an answer {span}")
     team.setdefault("submissions", []).append(
         {"q": req.question, "value": value, "shown": _written_out(value), "at": _now()})
-    return await _save_modified(ref, game, team, user)
+    return await _save_modified(game, team, user)
 
 
-async def _submit_modified_interval(ref, game: dict, team: dict, user: User, req: Submission) -> dict:
+async def _submit_modified_interval(game: dict, team: dict, user: User, req: Submission) -> dict:
     """An interval for one of a modified game's normal questions, as in the
     normal game: the last one for a question counts."""
     if team.get("finished"):
@@ -866,17 +870,17 @@ async def _submit_modified_interval(ref, game: dict, team: dict, user: User, req
     if _interval_part(game, team)["attempts_left"] <= 0:
         raise HTTPException(400, "You've used all your interval submissions")
     team.setdefault("submissions", []).append({"q": req.question, "low": low, "high": high, "at": _now()})
-    return await _save_modified(ref, game, team, user)
+    return await _save_modified(game, team, user)
 
 
-async def _save_modified(ref, game: dict, team: dict, user: User) -> dict:
+async def _save_modified(game: dict, team: dict, user: User) -> dict:
     if _team_done(game, team):
         team["finished"] = True           # nothing more they can do
     teams = game["teams"]
     teams[str(user.id)] = team
-    await ref.update({"teams": teams})
+    game.update({"teams": teams})
     game["teams"] = teams
-    await _close_if_over(ref, game)
+    await _close_if_over(game)
     reveal = game["status"] == FINISHED
     return {"ok": True, "standing": modified_standing(game, str(user.id), modified_results(game), reveal),
             "status": game["status"]}
@@ -891,8 +895,7 @@ class SetAnswer(BaseModel):
 async def set_answer(game_id: str, req: SetAnswer, user: User = Depends(current_user)):
     """The host sets (or corrects) a modified question's own answer, at any
     point: before, during or after the game. Only "fixed" ones have one."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         if not _is_host(game, user):
             raise HTTPException(403, "Only the host can set answers")
         questions = game.get("questions") or []
@@ -906,24 +909,23 @@ async def set_answer(game_id: str, req: SetAnswer, user: User = Depends(current_
         except ValueError:
             raise HTTPException(400, "The answer must be a number (e.g. 1500, 1.5e3, 3x10^6)"
                                 + (", above zero" if kind == INTERVAL else ""))
-        await ref.update({"questions": questions})
+        game.update({"questions": questions})
     return {"ok": True}
 
 
 @router.post("/game/{game_id}/finish")
 async def finish_team(game_id: str, user: User = Depends(current_user)):
     """A team locks in its answers. When every team has, the game ends."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         team = _team_or_403(game, user)
         if game["status"] != PLAYING:
             raise HTTPException(400, "The game isn't running")
         team["finished"] = True
         teams = game["teams"]
         teams[str(user.id)] = team
-        await ref.update({"teams": teams})
+        game.update({"teams": teams})
         game["teams"] = teams
-        await _close_if_over(ref, game)
+        await _close_if_over(game)
     return {"ok": True, "status": game["status"]}
 
 
@@ -936,8 +938,7 @@ async def report_flags(game_id: str, req: FlagReport, user: User = Depends(curre
     """A team's page reporting what it blocked or saw since its last report
     (left full screen, switched tab, irregular keys, copy/paste attempts),
     added to the team's running counts for the host. Only while playing."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         team = _team_or_403(game, user)
         if game["status"] != PLAYING:
             return {"ok": True, "ignored": True}
@@ -948,17 +949,17 @@ async def report_flags(game_id: str, req: FlagReport, user: User = Depends(curre
         team["flags"], team["flags_at"] = flags, _now()
         teams = game["teams"]
         teams[str(user.id)] = team
-        await ref.update({"teams": teams})
+        game.update({"teams": teams})
     return {"ok": True}
 
 
 @router.get("/game/{game_id}/state")
-async def game_state(game_id: str, user: User = Depends(current_user)):
+async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
     """What this person's screen needs: the host sees every team; a team sees
-    its own standing. Answers only once the game has finished."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
-        await _close_if_over(ref, game)
+    its own standing. Answers only once the game has finished. From memory;
+    only a poll that finds the game over takes the lock."""
+    await _close_due(game_id)
+    game = await store.get(game_id)
     uid = str(user.id)
     is_host = _is_host(game, user)
     team = (game.get("teams") or {}).get(uid)

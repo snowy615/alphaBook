@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
-from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import scores
 from app.auth import current_user, current_user_for_polling
@@ -243,11 +243,82 @@ async def rules_page(request: Request):
     })
 
 
+# Games live in app/live.py's store (memory first, one change at a time per
+# game, Firestore written in the background). See docs/LIVE_GAMES.md.
+store = live.LiveStore("headline_games", missing="Game not found")
+
+
+def _tick(game: dict) -> int:
+    """Seconds since the start, capped at the game's length."""
+    started_at = game.get("started_at")
+    if started_at:
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=dt.timezone.utc)
+        elapsed = (dt.datetime.now(dt.timezone.utc) - started_at).total_seconds()
+    else:
+        elapsed = 0
+    return min(int(elapsed), game.get("duration", 300))
+
+
+def _price_at(game: dict, tick: int) -> float:
+    prices = game.get("prices", [])
+    return prices[tick] if tick < len(prices) else prices[-1] if prices else 100
+
+
+def _leaderboard(game: dict, price: float) -> list:
+    trades = game.get("trades", {})
+    rows = []
+    for p in game.get("players", []):
+        user_trades = trades.get(p["user_id"], [])
+        rows.append({"user_id": p["user_id"], "username": p["username"],
+                     "position": sum(t["delta"] for t in user_trades),
+                     "pnl": round(sum(t["delta"] * (price - t["price"]) for t in user_trades), 2)})
+    rows.sort(key=lambda x: x["pnl"], reverse=True)
+    return rows
+
+
+def due(game: dict) -> bool:
+    """A running game whose time is up has to be finished and scored."""
+    return game.get("status") == "active" and _tick(game) >= game.get("duration", 300)
+
+
+async def _finish(game: dict, game_id: str) -> None:
+    """Inside store.edit: end the game and record everyone's result."""
+    game["status"] = "finished"
+    if game.get("scored"):
+        return
+    game["scored"] = True
+    trades, news_schedule = game.get("trades", {}), game.get("news_schedule", [])
+    prices = game.get("prices", [])
+    current_price = _price_at(game, _tick(game))
+    final_price = prices[-1] if prices else current_price
+    leaderboard = _leaderboard(game, current_price)
+    feedback_by_user = {}
+    for row in leaderboard:
+        coaching = fb.analyse("headline", {
+            "pnl": row["pnl"],
+            "position": row["position"],
+            "trades": trades.get(row["user_id"], []),
+            "news": news_schedule,
+        })
+        feedback_by_user[row["user_id"]] = coaching
+        await scores.record_result(
+            "headline", row["user_id"], row["username"], row["pnl"],
+            game_id=game_id,
+            detail={"template": game.get("template_name", ""),
+                    "position": row["position"],
+                    "strategy": direction_record(trades.get(row["user_id"], []), final_price)},
+            feedback=coaching,
+        )
+    await scores.rate_game("headline", game_id, [
+        {"user_id": r["user_id"], "username": r["username"], "value": r["pnl"]} for r in leaderboard
+    ], context=scores.context_of("headline", {"template": game.get("template_name", "")}))
+    game["feedback"] = feedback_by_user
+
+
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
-    doc = await db_module.db.collection("headline_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    await store.get(game_id)
     return templates.TemplateResponse("headline_game.html", {
         "request": request,
         "app_name": "AlphaBook",
@@ -286,81 +357,51 @@ async def create_game(req: CreateRequest, user: User = Depends(current_user)):
         "created_at": dt.datetime.now(dt.timezone.utc),
         "started_at": None,
     }
-
-    doc_ref = db_module.db.collection("headline_games").document()
-    await doc_ref.set(game_data)
-
-    return {"ok": True, "game_id": doc_ref.id, "join_code": join_code}
+    game_id = await store.create(game_data)
+    return {"ok": True, "game_id": game_id, "join_code": join_code}
 
 
 # ---- Player: Join game ----
 @router.post("/join")
 async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     code = req.join_code.strip().upper()
-    q = db_module.db.collection("headline_games") \
-        .where("join_code", "==", code) \
-        .where("status", "==", "lobby").limit(1)
-    docs = await q.get()
-    if not docs:
+    game_id = await store.find("join_code", code, status="lobby") if code else None
+    if not game_id:
         raise HTTPException(status_code=404, detail="Game not found or already started")
 
-    doc = docs[0]
-    game_data = doc.to_dict()
-
-    if not game_data.get("is_visible", True):
-        raise HTTPException(status_code=404, detail="Game not found or already started")
-    if game_data.get("is_paused", False):
-        raise HTTPException(status_code=423, detail="Game is paused by admin")
-
-    for p in game_data.get("players", []):
-        if p["user_id"] == str(user.id):
-            return {"ok": True, "game_id": doc.id, "message": "Already joined"}
-
-    players = game_data.get("players", [])
-    players.append({
-        "user_id": str(user.id),
-        "username": user.username,
-    })
-    await doc.reference.update({"players": players})
-
-    return {"ok": True, "game_id": doc.id}
+    async with store.edit(game_id) as game_data:
+        if game_data.get("status") != "lobby" or not game_data.get("is_visible", True):
+            raise HTTPException(status_code=404, detail="Game not found or already started")
+        if game_data.get("is_paused", False):
+            raise HTTPException(status_code=423, detail="Game is paused by admin")
+        players = game_data.setdefault("players", [])
+        if any(p["user_id"] == str(user.id) for p in players):
+            return {"ok": True, "game_id": game_id, "message": "Already joined"}
+        players.append({"user_id": str(user.id), "username": user.username})
+    return {"ok": True, "game_id": game_id}
 
 
 # ---- Admin: Start game ----
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, user: User = Depends(current_user)):
-    doc = await db_module.db.collection("headline_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    async with store.edit(game_id) as game_data:
+        _require_host(game_data, user)
+        if game_data["status"] != "lobby":
+            return {"ok": True, "status": game_data["status"]}
 
-    game_data = doc.to_dict()
-    _require_host(game_data, user)
-    if game_data["status"] != "lobby":
-        return {"ok": True, "status": game_data["status"]}
+        # Auto-add the host to players if not already there
+        players = game_data.setdefault("players", [])
+        if str(user.id) not in [p["user_id"] for p in players]:
+            players.append({"user_id": str(user.id), "username": user.username})
 
-    # Auto-add admin to players if not already there
-    players = game_data.get("players", [])
-    admin_uid = str(user.id)
-    if admin_uid not in [p["user_id"] for p in players]:
-        players.append({"user_id": admin_uid, "username": user.username})
-
-    # Generate price path
-    path = generate_price_path(game_data["template"], game_data["duration"])
-
-    # Initialize trades for each player
-    trades = {}
-    for p in players:
-        trades[p["user_id"]] = []
-
-    await doc.reference.update({
-        "status": "active",
-        "prices": path["prices"],
-        "news_schedule": path["news_schedule"],
-        "players": players,
-        "trades": trades,
-        "started_at": dt.datetime.now(dt.timezone.utc),
-    })
-
+        path = generate_price_path(game_data["template"], game_data["duration"])
+        game_data.update({
+            "status": "active",
+            "prices": path["prices"],
+            "news_schedule": path["news_schedule"],
+            "trades": {p["user_id"]: [] for p in players},
+            "started_at": dt.datetime.now(dt.timezone.utc),
+        })
     return {"ok": True, "status": "active"}
 
 
@@ -370,75 +411,42 @@ async def trade(game_id: str, req: TradeRequest, user: User = Depends(current_us
     if req.position < -1000 or req.position > 1000:
         raise HTTPException(status_code=400, detail="Position must be between -1000 and +1000")
 
-    doc = await db_module.db.collection("headline_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    async with store.edit(game_id) as game_data:
+        if game_data["status"] != "active":
+            raise HTTPException(status_code=400, detail="Game is not active")
+        uid = str(user.id)
+        if uid not in [p["user_id"] for p in game_data.get("players", [])]:
+            raise HTTPException(status_code=403, detail="Not in this game")
 
-    game_data = doc.to_dict()
-    if game_data["status"] != "active":
-        raise HTTPException(status_code=400, detail="Game is not active")
+        tick = _tick(game_data)
+        if tick >= game_data["duration"]:
+            raise HTTPException(status_code=400, detail="Game has ended")
 
-    uid = str(user.id)
-    player_ids = [p["user_id"] for p in game_data.get("players", [])]
-    if uid not in player_ids:
-        raise HTTPException(status_code=403, detail="Not in this game")
-
-    # Calculate current tick
-    started_at = game_data.get("started_at")
-    if started_at:
-        now = dt.datetime.now(dt.timezone.utc)
-        if started_at.tzinfo is None:
-            started_at = started_at.replace(tzinfo=dt.timezone.utc)
-        elapsed = (now - started_at).total_seconds()
-    else:
-        elapsed = 0
-    tick = min(int(elapsed), game_data["duration"])
-
-    if tick >= game_data["duration"]:
-        raise HTTPException(status_code=400, detail="Game has ended")
-
-    # Get current position
-    trades = game_data.get("trades", {})
-    user_trades = trades.get(uid, [])
-    current_pos = sum(t["delta"] for t in user_trades)
-    delta = req.position - current_pos
-
-    if delta == 0:
-        return {"ok": True, "message": "No change"}
-
-    # Record trade
-    prices = game_data.get("prices", [])
-    current_price = prices[tick] if tick < len(prices) else prices[-1]
-
-    user_trades.append({
-        "delta": delta,
-        "price": current_price,
-        "tick": tick,
-    })
-    trades[uid] = user_trades
-
-    await doc.reference.update({"trades": trades})
-
+        trades = game_data.setdefault("trades", {})
+        user_trades = trades.setdefault(uid, [])
+        delta = req.position - sum(t["delta"] for t in user_trades)
+        if delta == 0:
+            return {"ok": True, "message": "No change"}
+        current_price = _price_at(game_data, tick)
+        user_trades.append({"delta": delta, "price": current_price, "tick": tick})
     return {"ok": True, "position": req.position, "price": current_price}
 
 
 # ---- Game state ----
 @router.get("/game/{game_id}/state")
 async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
-    doc = await db_module.db.collection("headline_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
-
-    game_data = doc.to_dict()
+    game_data = await store.get(game_id)            # memory: no lock, no database
     uid = str(user.id)
     is_admin = user.is_admin
-    status = game_data["status"]
     players = game_data.get("players", [])
-
-    player_ids = [p["user_id"] for p in players]
-    if uid not in player_ids and not is_admin:
+    if uid not in [p["user_id"] for p in players] and not is_admin:
         raise HTTPException(status_code=403, detail="Not in this game")
+    if due(game_data):
+        async with store.edit(game_id) as game_data:
+            if due(game_data):
+                await _finish(game_data, game_id)
 
+    status = game_data["status"]
     result = {
         "game_id": game_id,
         "status": status,
@@ -451,40 +459,14 @@ async def game_state(game_id: str, user: User = Depends(current_user_for_polling
         "duration": game_data.get("duration", 300),
         "start_price": game_data.get("start_price", 100),
     }
-
     if status == "lobby":
         return result
 
     # Active or finished
-    started_at = game_data.get("started_at")
     prices = game_data.get("prices", [])
     news_schedule = game_data.get("news_schedule", [])
-    trades = game_data.get("trades", {})
-    duration = game_data.get("duration", 300)
-
-    # Calculate current tick
-    if started_at:
-        now = dt.datetime.now(dt.timezone.utc)
-        if started_at.tzinfo is None:
-            started_at = started_at.replace(tzinfo=dt.timezone.utc)
-        elapsed = (now - started_at).total_seconds()
-    else:
-        elapsed = 0
-    tick = min(int(elapsed), duration)
-
-    # Auto-finish if time is up
-    just_finished = False
-    if tick >= duration and status == "active":
-        # `scored` is set in the same write so concurrent pollers hitting this
-        # branch together don't each record the game.
-        await doc.reference.update({"status": "finished", "scored": True})
-        just_finished = not game_data.get("scored")
-        status = "finished"
-        result["status"] = "finished"
-
-    current_price = prices[tick] if tick < len(prices) else prices[-1] if prices else 100
-
-    # Price history up to current tick
+    tick = _tick(game_data)
+    current_price = _price_at(game_data, tick)
     result["tick"] = tick
     result["current_price"] = current_price
     result["price_history"] = prices[:tick + 1]
@@ -499,63 +481,12 @@ async def game_state(game_id: str, user: User = Depends(current_user_for_polling
         # Also include ALL news for the analysis page (even unreleased ones)
         result["all_news"] = news_schedule
 
-    # Calculate positions and PnL for all players
-    leaderboard = []
-    my_position = 0
-    my_pnl = 0.0
-
-    for p in players:
-        pid = p["user_id"]
-        user_trades = trades.get(pid, [])
-        position = sum(t["delta"] for t in user_trades)
-        pnl = sum(t["delta"] * (current_price - t["price"]) for t in user_trades)
-
-        entry = {
-            "user_id": pid,
-            "username": p["username"],
-            "position": position,
-            "pnl": round(pnl, 2),
-        }
-        leaderboard.append(entry)
-
-        if pid == uid:
-            my_position = position
-            my_pnl = round(pnl, 2)
-
-    # Sort leaderboard by PnL descending
-    leaderboard.sort(key=lambda x: x["pnl"], reverse=True)
-
+    leaderboard = _leaderboard(game_data, current_price)
+    mine = next((r for r in leaderboard if r["user_id"] == uid), None)
     result["leaderboard"] = leaderboard
-    result["my_position"] = my_position
-    result["my_pnl"] = my_pnl
-    result["my_trades"] = trades.get(uid, [])
-
-    if just_finished:
-        feedback_by_user = {}
-        final_price = prices[-1] if prices else current_price
-        for row in leaderboard:
-            coaching = fb.analyse("headline", {
-                "pnl": row["pnl"],
-                "position": row["position"],
-                "trades": trades.get(row["user_id"], []),
-                "news": news_schedule,
-            })
-            feedback_by_user[row["user_id"]] = coaching
-            await scores.record_result(
-                "headline", row["user_id"], row["username"], row["pnl"],
-                game_id=game_id,
-                detail={"template": game_data.get("template_name", ""),
-                        "position": row["position"],
-                        "strategy": direction_record(trades.get(row["user_id"], []), final_price)},
-                feedback=coaching,
-            )
-        await scores.rate_game("headline", game_id, [
-            {"user_id": r["user_id"], "username": r["username"], "value": r["pnl"]} for r in leaderboard
-        ], context=scores.context_of("headline", {"template": game_data.get("template_name", "")}))
-        await doc.reference.update({"feedback": feedback_by_user})
-        game_data["feedback"] = feedback_by_user
-
+    result["my_position"] = mine["position"] if mine else 0
+    result["my_pnl"] = mine["pnl"] if mine else 0.0
+    result["my_trades"] = game_data.get("trades", {}).get(uid, [])
     if status == "finished":
         result["feedback"] = (game_data.get("feedback") or {}).get(uid)
-
     return result

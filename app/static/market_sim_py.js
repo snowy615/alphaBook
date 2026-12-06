@@ -114,7 +114,7 @@
     }
 
     loadOpenRuns();
-    setInterval(loadOpenRuns, 5000);
+    pollEvery(loadOpenRuns, 5000, { hiddenMs: 30000 });
   }
 
   // ── The connect-your-bot panel ────────────────────────────────────────

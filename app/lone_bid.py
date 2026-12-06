@@ -36,14 +36,12 @@ simultaneous picks from overwriting each other.
 """
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import itertools
 import logging
 import math
 import random
 import string
-import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -52,7 +50,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import scores
 from app.auth import current_user, current_user_for_polling
@@ -618,53 +616,25 @@ def final_table(game: dict) -> List[Dict[str, Any]]:
 
 
 # ── Persistence ──────────────────────────────────────────────────────────────
+# Tables live in app/live.py's store: polls are answered from memory, changes
+# go through store.edit one at a time per table, and Firestore is written in
+# the background. See docs/LIVE_GAMES.md.
 
-_locks: Dict[str, asyncio.Lock] = {}
-
-
-def _lock(game_id: str) -> asyncio.Lock:
-    return _locks.setdefault(game_id, asyncio.Lock())
-
-
-# Every open table asks for its state once a second, so a busy evening is
-# dozens of requests a second. The app runs on one instance, so live tables
-# are kept in memory: a poll that changes nothing never touches Firestore,
-# and every change is still written through. An entry is re-read after
-# CACHE_SECONDS so that, during a deploy, a table picks up what the other
-# revision wrote.
-CACHE_SECONDS = 20
-CACHE_DROP_SECONDS = 15 * 60
-_cache: Dict[str, Tuple[float, dict]] = {}
+store = live.LiveStore(COLLECTION, missing="Table not found")
 
 
-def _remember(game_id: str, game: dict) -> None:
-    now = time.monotonic()
-    _cache[game_id] = (now, game)
-    if len(_cache) > 200:                      # forget tables nobody has touched for a while
-        for gid, (t, _) in list(_cache.items()):
-            if now - t > CACHE_DROP_SECONDS:
-                _cache.pop(gid, None)
-                if not _lock(gid).locked():
-                    _locks.pop(gid, None)
-
-
-async def _load(game_id: str) -> Tuple[Any, dict]:
-    ref = db_module.db.collection(COLLECTION).document(game_id)
-    hit = _cache.get(game_id)
-    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
-        return ref, hit[1]
-    doc = await ref.get()
-    if not doc.exists:
-        _cache.pop(game_id, None)
-        raise HTTPException(404, "Table not found")
-    game = doc.to_dict() or {}
-    _remember(game_id, game)
-    return ref, game
-
-
-async def _save(ref, game_id: str, game: dict) -> None:
-    await ref.set(game)
-    _remember(game_id, game)
+def due(game: dict, now: Optional[dt.datetime] = None) -> bool:
+    """Whether a poll has to move the table on (a timer ran out, everyone has
+    chosen, only bots are left, or a finished game still needs scoring)."""
+    status = game.get("status")
+    if status == "finished":
+        return not game.get("scored")
+    if status != "playing":
+        return False
+    phase = game.get("phase")
+    return (_deadline_passed(game, now or _now()) or not _humans_left(game)
+            or (phase == "reveal" and _everyone_in(game, "reveals"))
+            or (phase == "play" and _everyone_in(game, "plays")))
 
 
 async def _record_results(game: dict, game_id: str) -> None:
@@ -694,12 +664,10 @@ async def _record_results(game: dict, game_id: str) -> None:
     game["feedback"] = coaching
 
 
-async def _settle(ref, game: dict, game_id: str, changed: bool) -> None:
+async def _settle(game: dict, game_id: str) -> None:
+    """Inside store.edit: score a game that has just finished."""
     if game.get("status") == "finished" and not game.get("scored"):
         await _record_results(game, game_id)
-        changed = True
-    if changed:
-        await _save(ref, game_id, game)
 
 
 # ── Requests ─────────────────────────────────────────────────────────────────
@@ -743,7 +711,7 @@ async def rules_page(request: Request):
 
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
-    await _load(game_id)
+    await store.get(game_id)
     return templates.TemplateResponse("lone_bid_game.html", {
         "request": request, "app_name": "AlphaBook", "game_id": game_id,
     })
@@ -768,38 +736,33 @@ async def create_game(req: Optional[SeatsRequest] = None, user: User = Depends(c
         "created_by": str(user.id), "host_name": user.username,
         "created_at": _now().isoformat(), "scored": False,
     }
-    await _save(db_module.db.collection(COLLECTION).document(game_id), game_id, game)
+    await store.create(game, game_id)
     return {"ok": True, "game_id": game_id, "join_code": game["join_code"]}
 
 
 @router.post("/join")
 async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     code = (req.join_code or "").strip().upper()
-    docs = await db_module.db.collection(COLLECTION) \
-        .where("join_code", "==", code).where("status", "==", "lobby").limit(1).get()
-    if not docs:
+    game_id = await store.find("join_code", code, status="lobby") if code else None
+    if not game_id:
         raise HTTPException(404, "No table waiting on that code")
-    doc = docs[0]
-    async with _lock(doc.id):
-        ref, game = await _load(doc.id)
+    async with store.edit(game_id) as game:
         uid = str(user.id)
         if player(game, uid):
-            return {"ok": True, "game_id": doc.id}
+            return {"ok": True, "game_id": game_id}
         if game.get("status") != "lobby":
             raise HTTPException(400, "That table has already started")
         if len(players(game)) >= plan(game)["seats"]:
             raise HTTPException(400, f"That table is full ({plan(game)['seats']} seats)")
         game["players"].append(new_player(uid, user.username))
-        await _save(ref, doc.id, game)
-    return {"ok": True, "game_id": doc.id}
+    return {"ok": True, "game_id": game_id}
 
 
 @router.post("/game/{game_id}/seats")
 async def set_seats(game_id: str, req: SeatsRequest, user: User = Depends(current_user)):
     """The host changes the table size before the start."""
     seats = _checked_seats(req.seats)
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         if game.get("created_by") != str(user.id) and not user.is_admin:
             raise HTTPException(403, "Only the host can change the table")
         if game.get("status") != "lobby":
@@ -807,52 +770,49 @@ async def set_seats(game_id: str, req: SeatsRequest, user: User = Depends(curren
         if seats < len(players(game)):
             raise HTTPException(400, f"{len(players(game))} people are already seated")
         game["seats"] = seats
-        await _save(ref, game_id, game)
     return {"ok": True, "seats": seats}
 
 
 @router.post("/game/{game_id}/leave")
 async def leave_lobby(game_id: str, user: User = Depends(current_user)):
     """Give up your seat before the deal (the host closes the table instead)."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         uid = str(user.id)
         if game.get("status") != "lobby":
             raise HTTPException(400, "The game has started")
         if game.get("created_by") == uid:
             raise HTTPException(400, "You're the host: start the game or just leave the page")
         game["players"] = [p for p in players(game) if p["user_id"] != uid]
-        await _save(ref, game_id, game)
     return {"ok": True}
 
 
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, req: StartRequest, user: User = Depends(current_user)):
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         if game.get("created_by") != str(user.id) and not user.is_admin:
             raise HTTPException(403, "Only the host of this table can start it")
         if game.get("status") != "lobby":
             return {"ok": True, "status": game.get("status")}
         start(game, req.bot_level)
-        await _save(ref, game_id, game)
     return {"ok": True, "status": "playing"}
 
 
 # ── Play ─────────────────────────────────────────────────────────────────────
 
 async def _act(game_id: str, user: User, fn) -> Dict[str, Any]:
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
-        changed = advance(game)
+    error = None
+    async with store.edit(game_id) as game:
+        advance(game)
         try:
             fn(game, str(user.id))
         except ValueError as exc:
-            await _settle(ref, game, game_id, changed)
-            raise HTTPException(400, str(exc))
-        advance(game)
-        await _settle(ref, game, game_id, True)
-        return state_view(game, game_id, user)
+            error = str(exc)              # keep what the clock moved on; refuse the move
+        else:
+            advance(game)
+        await _settle(game, game_id)
+    if error:
+        raise HTTPException(400, error)
+    return state_view(game, game_id, user)
 
 
 @router.post("/game/{game_id}/reveal")
@@ -868,24 +828,24 @@ async def play(game_id: str, req: PlayRequest, user: User = Depends(current_user
 @router.post("/game/{game_id}/next")
 async def next_turn(game_id: str, req: NextRequest, user: User = Depends(current_user)):
     """The host moves on from a result before its time is up."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
+    async with store.edit(game_id) as game:
         if game.get("created_by") != str(user.id) and not user.is_admin:
             raise HTTPException(403, "Only the host can move the table on")
-        changed = advance(game)
+        advance(game)
         if skip_result(game, req.round, req.turn):
             advance(game)
-            changed = True
-        await _settle(ref, game, game_id, changed)
-        return state_view(game, game_id, user)
+        await _settle(game, game_id)
+    return state_view(game, game_id, user)
 
 
 @router.get("/game/{game_id}/state")
 async def state(game_id: str, user: User = Depends(current_user_for_polling)):
     """Polled by the table, and the table's clock: a phase whose time is up
-    is closed here, so play moves on without a background task."""
-    async with _lock(game_id):
-        ref, game = await _load(game_id)
-        changed = advance(game)
-        await _settle(ref, game, game_id, changed)
-        return state_view(game, game_id, user)
+    is closed here, so play moves on without a background task. Answered from
+    memory; only a poll that finds the table due takes the lock."""
+    game = await store.get(game_id)
+    if due(game):
+        async with store.edit(game_id) as game:
+            advance(game)
+            await _settle(game, game_id)
+    return state_view(game, game_id, user)

@@ -351,7 +351,6 @@ class TestCache:
         from app import db as db_module
         fake = _CountingDB()
         monkeypatch.setattr(db_module, "db", fake, raising=False)
-        monkeypatch.setattr(lb, "_cache", {})
         g = make_game(3)
         fake.store["t1"] = g
 
@@ -368,7 +367,6 @@ class TestCache:
         from app import db as db_module
         fake = _CountingDB()
         monkeypatch.setattr(db_module, "db", fake, raising=False)
-        monkeypatch.setattr(lb, "_cache", {})
         fake.store["t2"] = make_game(3)
 
         async def go():
@@ -382,14 +380,12 @@ class TestCache:
         from app import db as db_module
         fake = _CountingDB()
         monkeypatch.setattr(db_module, "db", fake, raising=False)
-        monkeypatch.setattr(lb, "_cache", {})
         fake.store["t3"] = make_game(3)
 
         async def go():
-            await lb._load("t3")
-            t, game = lb._cache["t3"]
-            lb._cache["t3"] = (t - lb.CACHE_SECONDS - 1, game)
-            await lb._load("t3")
+            await lb.store.get("t3")
+            lb.store._entries["t3"].synced_at -= lb.store.refresh_seconds + 1
+            await lb.store.get("t3")
             return fake.counts["get"]
 
         assert asyncio.run(go()) == 2

@@ -45,6 +45,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app import db as db_module
+from app import live
 from app.admin import require_admin
 from app.auth import current_user, current_user_for_polling
 from app.models import User
@@ -158,13 +159,9 @@ def _grade(question: Dict[str, Any], parsed: Optional[float]) -> bool:
 
 # ── Session helpers ──────────────────────────────────────────────────────────
 
-async def _load(user_id: str) -> Optional[dict]:
-    doc = await db_module.db.collection(COLLECTION).document(user_id).get()
-    return doc.to_dict() if doc.exists else None
-
-
-async def _save(user_id: str, session: dict) -> None:
-    await db_module.db.collection(COLLECTION).document(user_id).set(session)
+# One session per candidate, kept in app/live.py's store: the page polls
+# /state every second, and that's answered from memory. See docs/LIVE_GAMES.md.
+store = live.LiveStore(COLLECTION, missing="No assessment")
 
 
 def _deadline(session: dict) -> dt.datetime:
@@ -264,52 +261,56 @@ async def unlock(req: UnlockRequest, user: User = Depends(current_user)):
         raise HTTPException(403, "That access code isn't right")
 
     uid = str(user.id)
-    session = await _load(uid)
+    session = await store.peek(uid)
     if session is None:
         session = {
             "user_id": uid, "username": user.username,
             "status": "ready", "unlocked_at": dt.datetime.utcnow(),
             "question_ids": [], "current_index": 0, "answers": [],
         }
-        await _save(uid, session)
+        await store.create(session, uid)
     return {"ok": True, "status": session["status"]}
 
 
 @router.post("/start")
 async def start(user: User = Depends(current_user)):
     uid = str(user.id)
-    session = await _load(uid)
-    if session is None:
+    if await store.peek(uid) is None:
         raise HTTPException(400, "Unlock the assessment first")
-    if session["status"] != "ready":
-        raise HTTPException(400, f"This assessment is already {session['status']}")
+    async with store.edit(uid) as session:
+        if session["status"] != "ready":
+            raise HTTPException(400, f"This assessment is already {session['status']}")
 
-    pool = list(QUESTION_BANK)
-    random.shuffle(pool)
-    chosen = pool[:min(QUESTIONS_PER_SESSION, len(pool))]
+        pool = list(QUESTION_BANK)
+        random.shuffle(pool)
+        chosen = pool[:min(QUESTIONS_PER_SESSION, len(pool))]
 
-    session.update({
-        "status": "active",
-        "question_ids": [q["id"] for q in chosen],
-        "current_index": 0,
-        "answers": [],
-        "started_at": dt.datetime.utcnow(),
-        "question_started_at": dt.datetime.now(dt.timezone.utc),
-    })
-    await _save(uid, session)
+        session.update({
+            "status": "active",
+            "question_ids": [q["id"] for q in chosen],
+            "current_index": 0,
+            "answers": [],
+            "started_at": dt.datetime.utcnow(),
+            "question_started_at": dt.datetime.now(dt.timezone.utc),
+        })
     return {"ok": True, "status": "active"}
+
+
+def _expired(session: dict) -> bool:
+    """Whether resolve_expired would time the current question out."""
+    return (session.get("status") == "active" and _seconds_left(session) <= 0
+            and _time_since_deadline(session) >= ANSWER_GRACE)
 
 
 @router.get("/state")
 async def state(user: User = Depends(current_user_for_polling)):
     uid = str(user.id)
-    session = await _load(uid)
+    session = await store.peek(uid)                 # memory: no lock, no database
     if session is None:
         return {"status": "locked"}
-
-    changed = resolve_expired(session)
-    if changed:
-        await _save(uid, session)
+    if _expired(session):
+        async with store.edit(uid) as session:
+            resolve_expired(session)
 
     out: Dict[str, Any] = {"status": session["status"]}
     if session["status"] == "active":
@@ -322,21 +323,20 @@ async def state(user: User = Depends(current_user_for_polling)):
 @router.post("/answer")
 async def answer(req: AnswerRequest, user: User = Depends(current_user)):
     uid = str(user.id)
-    session = await _load(uid)
+    session = await store.peek(uid)
     if session is None or session["status"] != "active":
         raise HTTPException(400, "No active question")
 
-    if resolve_expired(session):
-        # The clock beat this submission to the server — already recorded as a
-        # timeout, so this stale POST is a no-op rather than a double-answer.
-        await _save(uid, session)
-        return {"ok": True, "status": session["status"]}
-
-    if req.index != session["current_index"]:
-        return {"ok": True, "status": session["status"]}   # already moved on
-
-    _record_answer(session, session["current_index"], raw=req.value, timed_out=False)
-    await _save(uid, session)
+    async with store.edit(uid) as session:
+        if session["status"] != "active":
+            return {"ok": True, "status": session["status"]}
+        if resolve_expired(session):
+            # The clock beat this submission to the server — already recorded as a
+            # timeout, so this stale POST is a no-op rather than a double-answer.
+            return {"ok": True, "status": session["status"]}
+        if req.index != session["current_index"]:
+            return {"ok": True, "status": session["status"]}   # already moved on
+        _record_answer(session, session["current_index"], raw=req.value, timed_out=False)
     return {"ok": True, "status": session["status"]}
 
 

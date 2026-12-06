@@ -11,17 +11,20 @@ import datetime as dt
 import logging
 import random
 import string
+import time
 from pathlib import Path
+from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import risk_episodes as ep_lib
 from app import scores
-from app.auth import current_user
+from app.auth import current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -66,11 +69,13 @@ def _current_day(game: dict) -> int:
     return int(elapsed // spd)
 
 
-async def _load(game_id: str):
-    doc = await db_module.db.collection(COLLECTION).document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
-    return doc, doc.to_dict()
+# Rounds live in app/live.py's store: polls are answered from memory and
+# changes go through store.edit, one at a time per round, reaching Firestore
+# in the background. See docs/LIVE_GAMES.md.
+store = live.LiveStore(COLLECTION, missing="Game not found")
+
+OPEN_LIST_SECONDS = 3          # the lobby list is asked for every 5 s by everyone on the page
+_open_list: Dict[str, Any] = {"at": 0.0, "docs": None}
 
 
 def _episode_of(game: dict) -> dict:
@@ -99,7 +104,7 @@ async def rules_page(request: Request):
 
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
-    await _load(game_id)
+    await store.get(game_id)
     return templates.TemplateResponse("risks_game.html", {
         "request": request,
         "app_name": "AlphaBook",
@@ -119,14 +124,20 @@ async def list_universes():
 @router.get("/open")
 async def open_games(user: User = Depends(current_user)):
     """Rounds still in their lobby or running, newest first."""
-    q = db_module.db.collection(COLLECTION).where("status", "in", ["lobby", "active"])
-    docs = await q.get()
+    now = time.monotonic()
+    if _open_list["docs"] is None or now - _open_list["at"] > OPEN_LIST_SECONDS:
+        q = db_module.db.collection(COLLECTION).where("status", "in", ["lobby", "active"])
+        _open_list["docs"] = {d.id: d.to_dict() or {} for d in await q.get()}
+        _open_list["at"] = now
+    found = {**_open_list["docs"], **{gid: g for gid, g in store.cached().items()
+                                     if g.get("status") in ("lobby", "active") or gid in _open_list["docs"]}}
     uid = str(user.id)
     rows = []
-    for d in docs:
-        g = d.to_dict()
+    for gid, g in found.items():
+        if g.get("status") not in ("lobby", "active"):        # finished since the list was read
+            continue
         rows.append({
-            "game_id": d.id,
+            "game_id": gid,
             "name": g.get("name") or "Risks",
             "join_code": g.get("join_code", ""),
             "universe_label": g.get("universe_label", ""),
@@ -173,9 +184,8 @@ async def create_game(req: CreateRequest, user: User = Depends(current_user)):
         "started_at": None,
     }
 
-    doc_ref = db_module.db.collection(COLLECTION).document()
-    await doc_ref.set(game)
-    return {"ok": True, "game_id": doc_ref.id, "join_code": join_code}
+    game_id = await store.create(game)
+    return {"ok": True, "game_id": game_id, "join_code": join_code}
 
 
 @router.post("/join")
@@ -184,73 +194,69 @@ async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     if len(code) != 6:
         raise HTTPException(status_code=400, detail="Join codes are six characters")
 
-    q = db_module.db.collection(COLLECTION) \
-        .where("join_code", "==", code) \
-        .where("status", "in", ["lobby", "active"]).limit(1)
-    docs = await q.get()
-    if not docs:
+    game_id = (await store.find("join_code", code, status="lobby")
+               or await store.find("join_code", code, status="active"))
+    if not game_id:
         raise HTTPException(status_code=404, detail="No open round with that code")
 
-    doc = docs[0]
-    game = doc.to_dict()
     uid = str(user.id)
-    players = game.get("players", [])
-
-    if any(p["user_id"] == uid for p in players):
-        return {"ok": True, "game_id": doc.id, "message": "Already joined"}
-
-    players.append({"user_id": uid, "username": user.username})
-    trades = game.get("trades", {})
-    trades.setdefault(uid, [])
-    await doc.reference.update({"players": players, "trades": trades})
-    return {"ok": True, "game_id": doc.id}
+    async with store.edit(game_id) as game:
+        if game.get("status") not in ("lobby", "active"):
+            raise HTTPException(status_code=404, detail="No open round with that code")
+        players = game.setdefault("players", [])
+        if any(p["user_id"] == uid for p in players):
+            return {"ok": True, "game_id": game_id, "message": "Already joined"}
+        players.append({"user_id": uid, "username": user.username})
+        game.setdefault("trades", {}).setdefault(uid, [])
+    return {"ok": True, "game_id": game_id}
 
 
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, user: User = Depends(current_user)):
-    doc, game = await _load(game_id)
-    if str(user.id) != game.get("created_by") and not user.is_admin:
-        raise HTTPException(status_code=403, detail="Only the host can start this round")
-    if game["status"] != "lobby":
-        return {"ok": True, "status": game["status"]}
+    async with store.edit(game_id) as game:
+        if str(user.id) != game.get("created_by") and not user.is_admin:
+            raise HTTPException(status_code=403, detail="Only the host can start this round")
+        if game["status"] != "lobby":
+            return {"ok": True, "status": game["status"]}
 
-    players = game.get("players", [])
-    uid = str(user.id)
-    if not any(p["user_id"] == uid for p in players):
-        players.append({"user_id": uid, "username": user.username})
-
-    trades = game.get("trades", {})
-    for p in players:
-        trades.setdefault(p["user_id"], [])
-
-    await doc.reference.update({
-        "status": "active",
-        "players": players,
-        "trades": trades,
-        "started_at": dt.datetime.now(dt.timezone.utc),
-    })
+        players = game.setdefault("players", [])
+        uid = str(user.id)
+        if not any(p["user_id"] == uid for p in players):
+            players.append({"user_id": uid, "username": user.username})
+        trades = game.setdefault("trades", {})
+        for p in players:
+            trades.setdefault(p["user_id"], [])
+        game["status"] = "active"
+        game["started_at"] = dt.datetime.now(dt.timezone.utc)
     return {"ok": True, "status": "active"}
 
 
 @router.post("/game/{game_id}/stop")
 async def stop_game(game_id: str, user: User = Depends(current_user)):
-    doc, game = await _load(game_id)
-    if str(user.id) != game.get("created_by") and not user.is_admin:
-        raise HTTPException(status_code=403, detail="Only the host can end this round")
-    if game["status"] == "active":
-        day = min(_current_day(game), game["days"] - 1)
-        await doc.reference.update({
-            "status": "finished",
-            "finished_day": day,
-            "scored": True,
-        })
-        if not game.get("scored"):
-            await _record_scores(game_id, game, day)
+    async with store.edit(game_id) as game:
+        if str(user.id) != game.get("created_by") and not user.is_admin:
+            raise HTTPException(status_code=403, detail="Only the host can end this round")
+        if game["status"] == "active":
+            await _finish(game_id, game, min(_current_day(game), game["days"] - 1))
     return {"ok": True, "status": "finished"}
 
 
+def due(game: dict) -> bool:
+    """A running round whose clock has passed the last day has to be closed."""
+    return game.get("status") == "active" and _current_day(game) >= game.get("days", 0)
+
+
+async def _finish(game_id: str, game: dict, day: int) -> None:
+    """Inside store.edit: close the round on ``day`` and score it (once)."""
+    already = game.get("scored")
+    game.update({"status": "finished", "finished_day": day, "scored": True})
+    if not already:
+        await _record_scores(game_id, game, day)
+
+
 async def _record_scores(game_id: str, game: dict, day: int) -> None:
-    """Rate each player and write them a note on how they carried the risk."""
+    """Inside store.edit: rate each player and write them a note on how they
+    carried the risk."""
     try:
         episode = _episode_of(game)
         trades = game.get("trades", {})
@@ -267,60 +273,63 @@ async def _record_scores(game_id: str, game: dict, day: int) -> None:
                 feedback=coaching,
             )
         await scores.rate_game("risks", game_id, rated)
-        await db_module.db.collection(COLLECTION).document(game_id).update(
-            {"feedback": feedback_by_user})
+        game["feedback"] = feedback_by_user
     except Exception:
         log.warning("Risks score recording failed for game %s", game_id, exc_info=True)
 
 
 @router.post("/game/{game_id}/trade")
 async def trade(game_id: str, req: TradeRequest, user: User = Depends(current_user)):
-    doc, game = await _load(game_id)
-    if game["status"] != "active":
-        raise HTTPException(status_code=400, detail="This round is not running")
+    async with store.edit(game_id) as game:
+        if game["status"] != "active":
+            raise HTTPException(status_code=400, detail="This round is not running")
 
-    uid = str(user.id)
-    if not any(p["user_id"] == uid for p in game.get("players", [])):
-        raise HTTPException(status_code=403, detail="You are not in this round")
+        uid = str(user.id)
+        if not any(p["user_id"] == uid for p in game.get("players", [])):
+            raise HTTPException(status_code=403, detail="You are not in this round")
 
-    episode = _episode_of(game)
-    day = _current_day(game)
-    if day >= episode["days"]:
-        raise HTTPException(status_code=400, detail="The round has closed")
+        episode = _episode_of(game)
+        day = _current_day(game)
+        if day >= episode["days"]:
+            raise HTTPException(status_code=400, detail="The round has closed")
 
-    trades = game.get("trades", {})
-    my_trades = trades.get(uid, [])
-    if len(my_trades) >= ep_lib.MAX_TRADES_PER_PLAYER:
-        raise HTTPException(status_code=429, detail="Trade limit reached for this round")
+        trades = game.get("trades", {})
+        my_trades = trades.get(uid, [])
+        if len(my_trades) >= ep_lib.MAX_TRADES_PER_PLAYER:
+            raise HTTPException(status_code=429, detail="Trade limit reached for this round")
 
-    ticker = req.ticker.strip().upper()
-    prices = ep_lib.prices_on(episode, day)
-    positions = ep_lib.positions_after(my_trades)
+        ticker = req.ticker.strip().upper()
+        prices = ep_lib.prices_on(episode, day)
+        positions = ep_lib.positions_after(my_trades)
 
-    target = int(req.target)
-    ok, why = ep_lib.check_trade(positions, prices, ticker, target)
-    if not ok:
-        raise HTTPException(status_code=400, detail=why)
+        target = int(req.target)
+        ok, why = ep_lib.check_trade(positions, prices, ticker, target)
+        if not ok:
+            raise HTTPException(status_code=400, detail=why)
 
-    delta = target - positions.get(ticker, 0)
-    if delta == 0:
-        return {"ok": True, "message": "No change", "position": target}
+        delta = target - positions.get(ticker, 0)
+        if delta == 0:
+            return {"ok": True, "message": "No change", "position": target}
 
-    my_trades.append({
-        "ticker": ticker,
-        "delta": delta,
-        "price": prices[ticker],
-        "day": day,
-    })
-    trades[uid] = my_trades
-    await doc.reference.update({"trades": trades})
+        my_trades.append({
+            "ticker": ticker,
+            "delta": delta,
+            "price": prices[ticker],
+            "day": day,
+        })
+        trades[uid] = my_trades
+        game["trades"] = trades
 
-    return {"ok": True, "ticker": ticker, "position": target, "price": prices[ticker]}
+        return {"ok": True, "ticker": ticker, "position": target, "price": prices[ticker]}
 
 
 @router.get("/game/{game_id}/state")
-async def game_state(game_id: str, user: User = Depends(current_user)):
-    doc, game = await _load(game_id)
+async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
+    game = await store.get(game_id)                 # memory: no lock, no database
+    if due(game):
+        async with store.edit(game_id) as game:
+            if due(game):
+                await _finish(game_id, game, min(_current_day(game), game["days"] - 1))
     uid = str(user.id)
     players = game.get("players", [])
     is_host = uid == game.get("created_by") or user.is_admin
@@ -359,12 +368,7 @@ async def game_state(game_id: str, user: User = Depends(current_user)):
     if status == "finished" and game.get("finished_day") is not None:
         day = min(int(game["finished_day"]), total_days - 1)
 
-    # Auto-close once the clock runs past the last day. `scored` goes in the
-    # same write so concurrent pollers don't each record the round.
-    just_finished = False
-    if finished and status == "active":
-        await doc.reference.update({"status": "finished", "finished_day": day, "scored": True})
-        just_finished = not game.get("scored")
+    if finished and status == "active":              # (closed above; a clock tick in between)
         status = "finished"
 
     out["status"] = status
@@ -394,11 +398,6 @@ async def game_state(game_id: str, user: User = Depends(current_user)):
     for i, row in enumerate(leaderboard, 1):
         row["rank"] = i
     out["leaderboard"] = leaderboard
-
-    if just_finished:
-        # Same path as a host-ended round, so the coaching is identical either way.
-        await _record_scores(game_id, game, day)
-        game["feedback"] = (await doc.reference.get()).to_dict().get("feedback", {})
 
     if status == "finished":
         out["feedback"] = (game.get("feedback") or {}).get(uid)

@@ -53,13 +53,13 @@ import random
 import string
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import scores
 from app.auth import current_user, current_user_for_polling
@@ -480,16 +480,27 @@ def _state_view(game: dict, game_id: str, user: User) -> Dict[str, Any]:
 
 # ── Persistence helpers ───────────────────────────────────────────────────────
 
-async def _load(game_id: str) -> Tuple[Any, dict]:
-    ref = db_module.db.collection(COLLECTION).document(game_id)
-    doc = await ref.get()
-    if not doc.exists:
-        raise HTTPException(404, "Table not found")
-    return ref, (doc.to_dict() or {})
+# Tables live in app/live.py's store (memory first, one change at a time per
+# table, Firestore written in the background). See docs/LIVE_GAMES.md.
+store = live.LiveStore(COLLECTION, missing="Table not found")
 
 
-async def _save(ref, game: dict) -> None:
-    await ref.set(game)
+def due(game: dict) -> bool:
+    """Whether a poll has to move the table on: a claim whose audit window is
+    over, or whose audit pool already covers it."""
+    claim = game.get("claim")
+    return bool(claim) and (_audit_pool(claim) >= claim["margin"] or _claim_elapsed(game) >= AUDIT_SECONDS)
+
+
+async def _close_due(game: dict, game_id: str) -> bool:
+    """Inside store.edit: resolve a claim whose time is up, and score the
+    game if that ended it."""
+    if not resolve_due(game):
+        return False
+    _check_endgame(game)
+    if game["status"] == "finished":
+        await _record_results(game, game_id)
+    return True
 
 
 async def _record_results(game: dict, game_id: str) -> None:
@@ -539,7 +550,7 @@ async def rules_page(request: Request):
 
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
-    await _load(game_id)
+    await store.get(game_id)
     return templates.TemplateResponse("toxic_flow_game.html", {
         "request": request,
         "app_name": "AlphaBook",
@@ -571,51 +582,46 @@ async def create_game(user: User = Depends(current_user)):
         "created_at": dt.datetime.utcnow(),
         "scored": False,
     }
-    await db_module.db.collection(COLLECTION).document(game_id).set(game)
+    await store.create(game, game_id)
     return {"ok": True, "game_id": game_id, "join_code": game["join_code"]}
 
 
 @router.post("/join")
 async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     code = (req.join_code or "").strip().upper()
-    docs = await db_module.db.collection(COLLECTION) \
-        .where("join_code", "==", code).where("status", "==", "lobby").limit(1).get()
-    if not docs:
+    game_id = await store.find("join_code", code, status="lobby") if code else None
+    if not game_id:
         raise HTTPException(404, "No table waiting on that code")
-
-    doc = docs[0]
-    game = doc.to_dict() or {}
     uid = str(user.id)
-
-    if _player(game, uid):
-        return {"ok": True, "game_id": doc.id}
-    if len(_players(game)) >= MAX_PLAYERS:
-        raise HTTPException(400, f"That table is full ({MAX_PLAYERS} seats)")
-
-    game["players"].append({
-        "user_id": uid, "username": user.username,
-        "chips": STARTING_CAPITAL, "hand": [], "bankrupt": False,
-    })
-    await doc.reference.set(game)
-    return {"ok": True, "game_id": doc.id}
+    async with store.edit(game_id) as game:
+        if _player(game, uid):
+            return {"ok": True, "game_id": game_id}
+        if game.get("status") != "lobby":
+            raise HTTPException(400, "That table has already started")
+        if len(_players(game)) >= MAX_PLAYERS:
+            raise HTTPException(400, f"That table is full ({MAX_PLAYERS} seats)")
+        game["players"].append({
+            "user_id": uid, "username": user.username,
+            "chips": STARTING_CAPITAL, "hand": [], "bankrupt": False,
+        })
+    return {"ok": True, "game_id": game_id}
 
 
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    _require_host(game, user)
-    if game["status"] != "lobby":
-        return {"ok": True, "status": game["status"]}
-    if len(_players(game)) < MIN_PLAYERS:
-        raise HTTPException(400, f"Toxic Flow needs at least {MIN_PLAYERS} players")
+    async with store.edit(game_id) as game:
+        _require_host(game, user)
+        if game["status"] != "lobby":
+            return {"ok": True, "status": game["status"]}
+        if len(_players(game)) < MIN_PLAYERS:
+            raise HTTPException(400, f"Toxic Flow needs at least {MIN_PLAYERS} players")
 
-    _deal(game["players"])
-    game["status"] = "playing"
-    game["started_at"] = dt.datetime.utcnow()
-    game["turn_id"] = game["players"][0]["user_id"]
-    _log(game, f"Deal complete — {len(_players(game))} players, "
-               f"${STARTING_CAPITAL} each.")
-    await _save(ref, game)
+        _deal(game["players"])
+        game["status"] = "playing"
+        game["started_at"] = dt.datetime.utcnow()
+        game["turn_id"] = game["players"][0]["user_id"]
+        _log(game, f"Deal complete — {len(_players(game))} players, "
+                   f"${STARTING_CAPITAL} each.")
     return {"ok": True, "status": "playing"}
 
 
@@ -623,146 +629,143 @@ async def start_game(game_id: str, user: User = Depends(current_user)):
 
 @router.post("/game/{game_id}/play")
 async def play(game_id: str, req: PlayRequest, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    resolve_due(game)
+    async with store.edit(game_id) as game:
+        resolve_due(game)
 
-    uid = str(user.id)
-    me = _player(game, uid)
-    if game["status"] != "playing":
-        raise HTTPException(400, "This table isn't running")
-    if not me or me.get("bankrupt"):
-        raise HTTPException(403, "You're not in this hand")
-    if game.get("claim") or game.get("pending_choice"):
-        raise HTTPException(400, "There's a claim on the table already")
-    if game.get("turn_id") != uid:
-        raise HTTPException(400, "It isn't your turn")
+        uid = str(user.id)
+        me = _player(game, uid)
+        if game["status"] != "playing":
+            raise HTTPException(400, "This table isn't running")
+        if not me or me.get("bankrupt"):
+            raise HTTPException(403, "You're not in this hand")
+        if game.get("claim") or game.get("pending_choice"):
+            raise HTTPException(400, "There's a claim on the table already")
+        if game.get("turn_id") != uid:
+            raise HTTPException(400, "It isn't your turn")
 
-    idxs = sorted(set(req.cards))
-    hand = me.get("hand") or []
-    if not 1 <= len(idxs) <= MAX_CARDS_PER_PLAY:
-        raise HTTPException(400, f"Play between 1 and {MAX_CARDS_PER_PLAY} cards")
-    if any(i < 0 or i >= len(hand) for i in idxs):
-        raise HTTPException(400, "You don't hold those cards")
-    if req.rank not in RANKS:
-        raise HTTPException(400, "That isn't a rank")
+        idxs = sorted(set(req.cards))
+        hand = me.get("hand") or []
+        if not 1 <= len(idxs) <= MAX_CARDS_PER_PLAY:
+            raise HTTPException(400, f"Play between 1 and {MAX_CARDS_PER_PLAY} cards")
+        if any(i < 0 or i >= len(hand) for i in idxs):
+            raise HTTPException(400, "You don't hold those cards")
+        if req.rank not in RANKS:
+            raise HTTPException(400, "That isn't a rank")
 
-    # The sequence: a fresh pile is free, otherwise you must claim the next rank.
-    if game.get("declared_rank") is not None:
-        want = next_rank(game["declared_rank"])
-        if req.rank != want:
-            raise HTTPException(400, f"The sequence is on {rank_name(want)} — "
-                                     f"claim that or nothing")
+        # The sequence: a fresh pile is free, otherwise you must claim the next rank.
+        if game.get("declared_rank") is not None:
+            want = next_rank(game["declared_rank"])
+            if req.rank != want:
+                raise HTTPException(400, f"The sequence is on {rank_name(want)} — "
+                                         f"claim that or nothing")
 
-    margin = len(idxs) * rank_value(req.rank)
-    if int(me["chips"]) < margin:
-        raise HTTPException(400, f"That claim needs ${margin} of margin and you "
-                                 f"hold ${int(me['chips'])}")
+        margin = len(idxs) * rank_value(req.rank)
+        if int(me["chips"]) < margin:
+            raise HTTPException(400, f"That claim needs ${margin} of margin and you "
+                                     f"hold ${int(me['chips'])}")
 
-    cards = [hand[i] for i in idxs]
-    me["hand"] = [c for i, c in enumerate(hand) if i not in set(idxs)]
-    me["chips"] = int(me["chips"]) - margin
+        cards = [hand[i] for i in idxs]
+        me["hand"] = [c for i, c in enumerate(hand) if i not in set(idxs)]
+        me["chips"] = int(me["chips"]) - margin
 
-    game["claim"] = {
-        "player_id": uid,
-        "rank": req.rank,
-        "count": len(cards),
-        "margin": margin,
-        "cards": cards,
-        "opened_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "audits": {},
-    }
-    game["declared_rank"] = req.rank
-    game["reveal"] = None
-    _log(game, f"{me['username']} posts {len(cards)}× {rank_name(req.rank)} "
-               f"for ${margin} margin.")
+        game["claim"] = {
+            "player_id": uid,
+            "rank": req.rank,
+            "count": len(cards),
+            "margin": margin,
+            "cards": cards,
+            "opened_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "audits": {},
+        }
+        game["declared_rank"] = req.rank
+        game["reveal"] = None
+        _log(game, f"{me['username']} posts {len(cards)}× {rank_name(req.rank)} "
+                   f"for ${margin} margin.")
 
-    await _save(ref, game)
-    return {"ok": True}
+        return {"ok": True}
 
 
 @router.post("/game/{game_id}/audit")
 async def audit(game_id: str, req: AuditRequest, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    if resolve_due(game):
-        await _save(ref, game)
-        raise HTTPException(400, "Too late — that claim has already resolved")
-
     uid = str(user.id)
-    me = _player(game, uid)
-    claim = game.get("claim")
-    if not claim:
-        raise HTTPException(400, "Nothing to audit")
-    if not me or me.get("bankrupt"):
-        raise HTTPException(403, "You're not in this hand")
-    if claim["player_id"] == uid:
-        raise HTTPException(400, "You can't audit yourself")
+    resolved = too_late = False
+    async with store.edit(game_id) as game:
+        if await _close_due(game, game_id):
+            too_late = True                     # saved: the claim resolved on its own
+        else:
+            me = _player(game, uid)
+            claim = game.get("claim")
+            if not claim:
+                raise HTTPException(400, "Nothing to audit")
+            if not me or me.get("bankrupt"):
+                raise HTTPException(403, "You're not in this hand")
+            if claim["player_id"] == uid:
+                raise HTTPException(400, "You can't audit yourself")
 
-    amount = int(req.amount)
-    if amount <= 0:
-        raise HTTPException(400, "Put something up")
-    if amount > int(me["chips"]):
-        raise HTTPException(400, f"You only hold ${int(me['chips'])}")
+            amount = int(req.amount)
+            if amount <= 0:
+                raise HTTPException(400, "Put something up")
+            if amount > int(me["chips"]):
+                raise HTTPException(400, f"You only hold ${int(me['chips'])}")
 
-    # Escrow the stake now, so a pool can't be promised and withdrawn.
-    me["chips"] = int(me["chips"]) - amount
-    audits = claim.get("audits") or {}
-    audits[uid] = int(audits.get(uid, 0)) + amount
-    claim["audits"] = audits
-    _log(game, f"{me['username']} puts ${amount} up to audit.")
+            # Escrow the stake now, so a pool can't be promised and withdrawn.
+            me["chips"] = int(me["chips"]) - amount
+            audits = claim.get("audits") or {}
+            audits[uid] = int(audits.get(uid, 0)) + amount
+            claim["audits"] = audits
+            _log(game, f"{me['username']} puts ${amount} up to audit.")
 
-    resolved = False
-    if _audit_pool(claim) >= claim["margin"]:
-        _resolve_audited(game)
-        _check_endgame(game)
-        resolved = True
-        if game["status"] == "finished":
-            await _record_results(game, game_id)
-
-    await _save(ref, game)
+            if _audit_pool(claim) >= claim["margin"]:
+                _resolve_audited(game)
+                _check_endgame(game)
+                resolved = True
+                if game["status"] == "finished":
+                    await _record_results(game, game_id)
+    if too_late:
+        raise HTTPException(400, "Too late — that claim has already resolved")
     return {"ok": True, "resolved": resolved}
 
 
 @router.post("/game/{game_id}/choose")
 async def choose(game_id: str, req: ChoiceRequest, user: User = Depends(current_user)):
-    ref, game = await _load(game_id)
-    choice = game.get("pending_choice")
-    uid = str(user.id)
-    if not choice:
-        raise HTTPException(400, "Nothing to decide")
-    if choice["player_id"] != uid:
-        raise HTTPException(403, "Not your decision")
+    async with store.edit(game_id) as game:
+        choice = game.get("pending_choice")
+        uid = str(user.id)
+        if not choice:
+            raise HTTPException(400, "Nothing to decide")
+        if choice["player_id"] != uid:
+            raise HTTPException(403, "Not your decision")
 
-    me = _player(game, uid)
-    shown = [card_label(c) for c in choice["cards"]]
+        me = _player(game, uid)
+        shown = [card_label(c) for c in choice["cards"]]
 
-    if req.action == "conceal":
-        _credit(game, uid, choice["margin"] + CONCEAL_BONUS)
-        game["pile"] = (game.get("pile") or []) + choice["cards"]
-        _log(game, f"{me['username']} concealed the lie and skimmed ${CONCEAL_BONUS}.")
-        game["reveal"] = {"kind": "conceal", "claimant": uid}
+        if req.action == "conceal":
+            _credit(game, uid, choice["margin"] + CONCEAL_BONUS)
+            game["pile"] = (game.get("pile") or []) + choice["cards"]
+            _log(game, f"{me['username']} concealed the lie and skimmed ${CONCEAL_BONUS}.")
+            game["reveal"] = {"kind": "conceal", "claimant": uid}
 
-    elif req.action == "flash":
-        target = _player(game, req.target_id or "")
-        if not target or target["user_id"] == uid or target.get("bankrupt"):
-            raise HTTPException(400, "Pick an opponent still in the hand")
-        _credit(game, uid, choice["margin"])
-        target["hand"] = (target.get("hand") or []) + choice["cards"]
-        target["hand"].sort(key=lambda c: (c["rank"], c["suit"]))
-        _log(game, f"{me['username']} flashed the lie ({' '.join(shown)}) — "
-                   f"{target['username']} eats {len(shown)} cards.")
-        game["reveal"] = {"kind": "flash", "claimant": uid, "cards": shown,
-                          "target": target["user_id"]}
-    else:
-        raise HTTPException(400, "Choose conceal or flash")
+        elif req.action == "flash":
+            target = _player(game, req.target_id or "")
+            if not target or target["user_id"] == uid or target.get("bankrupt"):
+                raise HTTPException(400, "Pick an opponent still in the hand")
+            _credit(game, uid, choice["margin"])
+            target["hand"] = (target.get("hand") or []) + choice["cards"]
+            target["hand"].sort(key=lambda c: (c["rank"], c["suit"]))
+            _log(game, f"{me['username']} flashed the lie ({' '.join(shown)}) — "
+                       f"{target['username']} eats {len(shown)} cards.")
+            game["reveal"] = {"kind": "flash", "claimant": uid, "cards": shown,
+                              "target": target["user_id"]}
+        else:
+            raise HTTPException(400, "Choose conceal or flash")
 
-    game["pending_choice"] = None
-    _advance_turn(game, uid)
-    _check_endgame(game)
-    if game["status"] == "finished":
-        await _record_results(game, game_id)
+        game["pending_choice"] = None
+        _advance_turn(game, uid)
+        _check_endgame(game)
+        if game["status"] == "finished":
+            await _record_results(game, game_id)
 
-    await _save(ref, game)
-    return {"ok": True}
+        return {"ok": True}
 
 
 @router.get("/game/{game_id}/state")
@@ -771,13 +774,8 @@ async def state(game_id: str, user: User = Depends(current_user_for_polling)):
     Polled by the table. Also the clock: a claim whose window has expired is
     resolved here, so play advances without a background task.
     """
-    ref, game = await _load(game_id)
-
-    changed = resolve_due(game)
-    if changed:
-        _check_endgame(game)
-        if game["status"] == "finished":
-            await _record_results(game, game_id)
-        await _save(ref, game)
-
+    game = await store.get(game_id)            # memory: no lock, no database
+    if due(game):
+        async with store.edit(game_id) as game:
+            await _close_due(game, game_id)
     return _state_view(game, game_id, user)

@@ -773,8 +773,8 @@
       showGuest();
     }
 
-    setInterval(() => { if (isAuthed) refreshAccount(); }, 5000);
-    setInterval(() => { if (isAuthed) loadOrders(); }, 4000);
+    pollEvery(async () => { if (isAuthed) await refreshAccount(); }, 5000, { hiddenMs: 30000 });
+    pollEvery(async () => { if (isAuthed) await loadOrders(); }, 4000, { hiddenMs: 30000 });
   }
 
   initAuthUI();

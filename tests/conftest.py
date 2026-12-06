@@ -74,3 +74,18 @@ def _fresh_collection_cache():
     ap._collection_cache.clear()
     yield
     ap._collection_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_live_games():
+    """Live game tables are kept in memory (app/live.py). Each test starts
+    with none, and writes go straight to the (fake) database instead of the
+    background, since each test request runs in its own event loop."""
+    from app import live
+    live.WRITE_BEHIND = False
+    for store in live.STORES:
+        store.clear()
+    yield
+    for store in live.STORES:
+        store.clear()
+    live.WRITE_BEHIND = True

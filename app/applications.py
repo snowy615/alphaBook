@@ -83,6 +83,7 @@ from app.outreach import (
 )
 from app.admin import require_admin
 from app.auth import account_hint, account_link, already_linked_message, application_using_email, current_user
+from app.auth import current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -999,7 +1000,7 @@ async def apply_page(request: Request):
 # ── Candidate API ─────────────────────────────────────────────────────────────
 
 @router.get("/state")
-async def state(user: User = Depends(current_user)):
+async def state(user: User = Depends(current_user_for_polling)):
     """Everything the apply page needs: eligibility, CV, and the live clocks."""
     uid = str(user.id)
     data = await _user_data(uid)
@@ -1740,7 +1741,7 @@ async def start_oa(user: User = Depends(current_user)):
 
 
 @router.get("/oa/state")
-async def oa_state(user: User = Depends(current_user)):
+async def oa_state(user: User = Depends(current_user_for_polling)):
     """The live assessment, resolved against the server clock on every read."""
     uid = str(user.id)
     application = await _load(uid)

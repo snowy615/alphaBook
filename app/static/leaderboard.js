@@ -230,5 +230,5 @@
   }
 
   load();
-  setInterval(load, 30000);
+  pollEvery(load, 30000, { hiddenMs: 120000 });
 })();

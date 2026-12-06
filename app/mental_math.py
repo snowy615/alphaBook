@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
-from app import db as db_module
+from app import live
 from app import feedback as fb
 from app import scores
 from app.auth import current_user, current_user_for_polling
@@ -315,6 +315,11 @@ def check_answer(submitted: str, correct: str) -> bool:
 
 
 # ---- Pages ----
+# Games live in app/live.py's store (memory first, one change at a time per
+# game, Firestore written in the background). See docs/LIVE_GAMES.md.
+store = live.LiveStore("mental_math_games", missing="Game not found")
+
+
 @router.get("", include_in_schema=False)
 async def rules_page(request: Request):
     """Mental Math rules and join page."""
@@ -327,9 +332,7 @@ async def rules_page(request: Request):
 @router.get("/game/{game_id}", include_in_schema=False)
 async def game_page(game_id: str, request: Request):
     """Mental Math game page."""
-    doc = await db_module.db.collection("mental_math_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    await store.get(game_id)
     return templates.TemplateResponse("mental_math_game.html", {
         "request": request,
         "app_name": "AlphaBook",
@@ -389,10 +392,8 @@ async def create_game(req: CreateGameRequest, user: User = Depends(current_user)
         "created_at": dt.datetime.utcnow(),
     }
 
-    doc_ref = db_module.db.collection("mental_math_games").document()
-    await doc_ref.set(game_data)
-
-    return {"ok": True, "game_id": doc_ref.id, "join_code": join_code}
+    game_id = await store.create(game_data)
+    return {"ok": True, "game_id": game_id, "join_code": join_code}
 
 
 # ---- Player: Join game ----
@@ -401,145 +402,117 @@ async def join_game(req: JoinRequest, user: User = Depends(current_user)):
     """Player joins a Mental Math game with a code."""
     code = req.join_code.strip().upper()
 
-    q = db_module.db.collection("mental_math_games") \
-        .where("join_code", "==", code) \
-        .where("status", "==", "lobby") \
-        .limit(1)
-    docs = await q.get()
-    if not docs:
+    game_id = await store.find("join_code", code, status="lobby") if code else None
+    if not game_id:
         raise HTTPException(status_code=404, detail="Game not found or already started")
 
-    doc = docs[0]
-    game_data = doc.to_dict()
-
-    if not game_data.get("is_visible", True):
-        raise HTTPException(status_code=404, detail="Game not found or already started")
-    if game_data.get("is_paused", False):
-        raise HTTPException(status_code=423, detail="Game is paused by admin")
-
-    # Check if already joined
-    for p in game_data.get("players", []):
-        if p["user_id"] == str(user.id):
-            return {"ok": True, "game_id": doc.id, "message": "Already joined"}
-
-    # Add player
-    players = game_data.get("players", [])
-    players.append({
-        "user_id": str(user.id),
-        "username": user.username,
-    })
-
-    await doc.reference.update({"players": players})
-    return {"ok": True, "game_id": doc.id}
+    async with store.edit(game_id) as game_data:
+        if game_data.get("status") != "lobby" or not game_data.get("is_visible", True):
+            raise HTTPException(status_code=404, detail="Game not found or already started")
+        if game_data.get("is_paused", False):
+            raise HTTPException(status_code=423, detail="Game is paused by admin")
+        players = game_data.setdefault("players", [])
+        if any(p["user_id"] == str(user.id) for p in players):
+            return {"ok": True, "game_id": game_id, "message": "Already joined"}
+        players.append({"user_id": str(user.id), "username": user.username})
+    return {"ok": True, "game_id": game_id}
 
 
 # ---- Admin: Start game ----
 @router.post("/game/{game_id}/start")
 async def start_game(game_id: str, user: User = Depends(current_user)):
     """Admin starts the game."""
-    doc = await db_module.db.collection("mental_math_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    async with store.edit(game_id) as game_data:
+        _require_host(game_data, user)
+        if game_data["status"] != "lobby":
+            raise HTTPException(status_code=400, detail="Game already started")
 
-    game_data = doc.to_dict()
-    _require_host(game_data, user)
-    if game_data["status"] != "lobby":
-        raise HTTPException(status_code=400, detail="Game already started")
+        game_data.update({
+            "status": "playing",
+            "started_at": dt.datetime.utcnow(),
+        })
 
-    await doc.reference.update({
-        "status": "playing",
-        "started_at": dt.datetime.utcnow(),
-    })
-
-    return {"ok": True, "status": "playing"}
+        return {"ok": True, "status": "playing"}
 
 
 # ---- Player: Submit answer ----
 @router.post("/game/{game_id}/answer")
 async def submit_answer(game_id: str, req: AnswerRequest, user: User = Depends(current_user)):
     """Player submits an answer for a specific question."""
-    doc = await db_module.db.collection("mental_math_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    async with store.edit(game_id) as game_data:
+        if game_data["status"] != "playing":
+            raise HTTPException(status_code=400, detail="Game is not in progress")
 
-    game_data = doc.to_dict()
-    if game_data["status"] != "playing":
-        raise HTTPException(status_code=400, detail="Game is not in progress")
+        # Verify player is in game
+        player_ids = [p["user_id"] for p in game_data.get("players", [])]
+        uid = str(user.id)
+        if uid not in player_ids:
+            raise HTTPException(status_code=403, detail="Not in this game")
 
-    # Verify player is in game
-    player_ids = [p["user_id"] for p in game_data.get("players", [])]
-    uid = str(user.id)
-    if uid not in player_ids:
-        raise HTTPException(status_code=403, detail="Not in this game")
+        questions = game_data.get("questions", [])
+        idx = req.question_index
+        if idx < 0 or idx >= len(questions):
+            raise HTTPException(status_code=400, detail="Invalid question index")
 
-    questions = game_data.get("questions", [])
-    idx = req.question_index
-    if idx < 0 or idx >= len(questions):
-        raise HTTPException(status_code=400, detail="Invalid question index")
+        correct_answer = questions[idx]["answer"]
+        is_correct = check_answer(req.answer, correct_answer)
 
-    correct_answer = questions[idx]["answer"]
-    is_correct = check_answer(req.answer, correct_answer)
+        # Update results
+        results = game_data.get("results", {})
+        if uid not in results:
+            results[uid] = {"score": 0, "answers": []}
 
-    # Update results
-    results = game_data.get("results", {})
-    if uid not in results:
-        results[uid] = {"score": 0, "answers": []}
+        # Check if already answered this question
+        answered_indices = {a["index"] for a in results[uid]["answers"]}
+        if idx in answered_indices:
+            return {"ok": True, "already_answered": True, "correct": is_correct}
 
-    # Check if already answered this question
-    answered_indices = {a["index"] for a in results[uid]["answers"]}
-    if idx in answered_indices:
-        return {"ok": True, "already_answered": True, "correct": is_correct}
+        results[uid]["answers"].append({
+            "index": idx,
+            "submitted": req.answer,
+            "correct": is_correct,
+        })
+        if is_correct:
+            results[uid]["score"] += 1
 
-    results[uid]["answers"].append({
-        "index": idx,
-        "submitted": req.answer,
-        "correct": is_correct,
-    })
-    if is_correct:
-        results[uid]["score"] += 1
+        game_data.update({"results": results})
 
-    await doc.reference.update({"results": results})
-
-    return {"ok": True, "correct": is_correct}
+        return {"ok": True, "correct": is_correct}
 
 
 # ---- Player: Finish (all questions done) ----
 @router.post("/game/{game_id}/finish")
 async def finish_player(game_id: str, user: User = Depends(current_user)):
     """Mark a player as finished."""
-    doc = await db_module.db.collection("mental_math_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
+    async with store.edit(game_id) as game_data:
+        uid = str(user.id)
 
-    game_data = doc.to_dict()
-    uid = str(user.id)
+        results = game_data.get("results", {})
+        if uid not in results:
+            results[uid] = {"score": 0, "answers": []}
+        results[uid]["finished"] = True
 
-    results = game_data.get("results", {})
-    if uid not in results:
-        results[uid] = {"score": 0, "answers": []}
-    results[uid]["finished"] = True
+        # Check if all players finished
+        players = game_data.get("players", [])
+        all_finished = all(
+            results.get(p["user_id"], {}).get("finished", False)
+            for p in players
+        )
 
-    # Check if all players finished
-    players = game_data.get("players", [])
-    all_finished = all(
-        results.get(p["user_id"], {}).get("finished", False)
-        for p in players
-    )
+        update_data = {"results": results}
+        if all_finished:
+            update_data["status"] = "finished"
 
-    update_data = {"results": results}
-    if all_finished:
-        update_data["status"] = "finished"
+        if all_finished and game_data.get("status") != "finished":
+            coaching = await _record_scores(game_id, game_data, results)
+            for pid, note in coaching.items():
+                if pid in results:
+                    results[pid]["feedback"] = note
+            update_data["results"] = results
 
-    if all_finished and game_data.get("status") != "finished":
-        coaching = await _record_scores(game_id, game_data, results)
-        for pid, note in coaching.items():
-            if pid in results:
-                results[pid]["feedback"] = note
-        update_data["results"] = results
+        game_data.update(update_data)
 
-    await doc.reference.update(update_data)
-
-    return {"ok": True, "all_finished": all_finished}
+        return {"ok": True, "all_finished": all_finished}
 
 
 async def _record_scores(game_id: str, game_data: dict, results: dict) -> dict:
@@ -582,11 +555,7 @@ async def _record_scores(game_id: str, game_data: dict, results: dict) -> dict:
 @router.get("/game/{game_id}/state")
 async def game_state(game_id: str, user: User = Depends(current_user_for_polling)):
     """Get current game state for a player."""
-    doc = await db_module.db.collection("mental_math_games").document(game_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Game not found")
-
-    game_data = doc.to_dict()
+    game_data = await store.get(game_id)            # memory: no lock, no database
     uid = str(user.id)
     is_admin = user.is_admin
     status = game_data["status"]
