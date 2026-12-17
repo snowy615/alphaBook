@@ -125,19 +125,42 @@ async def _profile(uid: str) -> Dict[str, Any]:
     return profile
 
 
-async def _bootcamp() -> Dict[str, Dict[str, Any]]:
-    """Every Bootcamp member: uid -> name, first name, Oxford email (or the
-    account's), and the To line for emailing them (their addresses, less any
-    they've opted out of). At most five minutes old."""
+USER_FIELDS = ["full_name", "username", "email", "membership", "track", "email_opt_out"]
+
+
+async def _recorded() -> set:
+    """Everyone the Bootcamp's records mention: in a group (or asking to
+    join one), marked on a register, or flagged by an Analyst."""
+    projects, registers, decisions = await asyncio.gather(_all_projects(), _registers(), _decisions())
+    uids = set(decisions)
+    for p in projects.values():
+        uids.update(p.get("members") or [], p.get("requests") or {})
+    for marks in registers.values():
+        uids.update(marks)
+    return uids
+
+
+async def _people() -> Dict[str, Dict[str, Any]]:
+    """Everyone who is or was in the Bootcamp: uid -> name, first name, Oxford
+    email (or the account's), and the To line for emailing them (their
+    addresses, less any they've opted out of). ``current`` is whether they're
+    in it now; ``converted``, whether they were and are an Analyst now. People
+    who moved on keep their name everywhere. At most five minutes old."""
     key, now = id(db_module.db), time.monotonic()
     hit = _bootcamp_cache.get(key)
     if hit and now - hit[0] < BOOTCAMP_SECONDS:
         return hit[1]
     users = db_module.db.collection("users")
     query = users.where(filter=FieldFilter("membership", "in", sorted(mb.BOOTCAMP_MEMBERSHIPS)))
-    docs = await query.select(["full_name", "username", "email", "membership", "track", "email_opt_out"]).get()
+    docs, recorded = await asyncio.gather(query.select(USER_FIELDS).get(), _recorded())
     accounts = {d.id: (d.to_dict() or {}) for d in docs}
     accounts = {uid: u for uid, u in accounts.items() if mb.membership_of(u) in mb.BOOTCAMP_MEMBERSHIPS}
+    current = set(accounts)
+    moved_on = [users.document(uid) for uid in sorted(recorded - current)]
+    if moved_on:
+        async for snap in db_module.db.get_all(moved_on, field_paths=USER_FIELDS):
+            if snap.exists:
+                accounts[snap.id] = snap.to_dict() or {}
     oxford_of: Dict[str, str] = {}
     if accounts:
         refs = [db_module.db.collection(APPLICATIONS).document(uid) for uid in accounts]
@@ -153,9 +176,16 @@ async def _bootcamp() -> Dict[str, Dict[str, Any]]:
                 addresses.append(a)
         name = (u.get("full_name") or "").strip() or u.get("username") or uid
         out[uid] = {"name": name, "first": name.split()[0], "email": addresses[0] if addresses else "",
-                    "to": ", ".join(mailer.apply_preferences(addresses, u.get("email_opt_out"))) if addresses else ""}
+                    "to": ", ".join(mailer.apply_preferences(addresses, u.get("email_opt_out"))) if addresses else "",
+                    "current": uid in current,
+                    "converted": uid not in current and mb.membership_of(u) in mb.ANALYST_MEMBERSHIPS}
     _bootcamp_cache[key] = (now, out)
     return out
+
+
+async def _bootcamp() -> Dict[str, Dict[str, Any]]:
+    """Only the people in the Bootcamp now (who its emails go to)."""
+    return {uid: m for uid, m in (await _people()).items() if m["current"]}
 
 
 async def access_of(user: Optional[User]) -> Optional[str]:
@@ -589,9 +619,10 @@ def _session_ids() -> List[str]:
     return [s["date"] for s in bootcamp_schedule()]
 
 
-async def _roster() -> Dict[str, Dict[str, str]]:
-    """Every Bootcamp member: uid -> name and Oxford email, for the register."""
-    return {uid: {"name": m["name"], "email": m["email"]} for uid, m in (await _bootcamp()).items()}
+async def _roster() -> Dict[str, Dict[str, Any]]:
+    """Everyone who is or was in the Bootcamp: uid -> name and Oxford email,
+    and whether they're in it now or converted to Analyst."""
+    return {uid: {k: m[k] for k in ("name", "email", "current", "converted")} for uid, m in (await _people()).items()}
 
 
 async def _registers() -> Dict[str, Dict[str, str]]:
@@ -621,14 +652,14 @@ async def attendance(user: User = Depends(require_reader)):
     registers, access = await asyncio.gather(_registers(), access_of(user))
     if access == ACCESS_EDITOR:
         roster = await _roster()
-        # Anyone marked who has since left the Bootcamp still shows, so marks don't vanish.
+        # Anyone marked whose account is gone still shows, so marks don't vanish.
         for marks in registers.values():
             for uid in marks:
                 roster.setdefault(uid, {"name": "(no longer in the Bootcamp)", "email": ""})
         members = []
         for uid, who in roster.items():
             marks = {sid: registers[sid][uid] for sid in registers if uid in registers[sid]}
-            members.append({"uid": uid, **who, "marks": marks, **attendance_summary(marks)})
+            members.append({"uid": uid, "name": who["name"], "email": who["email"], "marks": marks, **attendance_summary(marks)})
         members.sort(key=lambda m: m["name"].lower())
         return {"can_edit": True, "sessions": sessions, "members": members, "marks": list(MARKS)}
     uid = str(user.id)
@@ -793,7 +824,12 @@ async def list_projects(user: User = Depends(require_reader)):
     also gets the join code and the requests waiting on them."""
     uid = str(user.id)
     access, roster, projects = await asyncio.gather(access_of(user), _roster(), _all_projects())
-    who = lambda u: {"uid": u, **roster.get(u, {"name": "(no longer in the Bootcamp)", "email": ""})}  # noqa: E731
+
+    def who(u: str) -> Dict[str, Any]:
+        # Name and email only: members see this, and who has converted is for Analysts (judging).
+        m = roster.get(u) or {}
+        return {"uid": u, "name": m.get("name", "(no longer in the Bootcamp)"), "email": m.get("email", "")}
+
     out = []
     for pid, p in projects.items():
         members = list(p.get("members") or [])
@@ -819,7 +855,8 @@ async def list_projects(user: User = Depends(require_reader)):
     # Everyone starts here: the members not in a project yet, so people
     # looking for a group (or for teammates) can find each other.
     placed = {u for p in projects.values() for u in p.get("members") or []}
-    undecided = sorted(({"uid": u, **who(u)} for u in roster if u not in placed), key=lambda m: m["name"].lower())
+    undecided = sorted(({"uid": u, **who(u)} for u, m in roster.items()
+                        if m["current"] and u not in placed), key=lambda m: m["name"].lower())
     editor = access == ACCESS_EDITOR
     extras, reviewers = await asyncio.gather(checkin_extras(projects, uid, editor, roster),
                                              _list_reviewers() if editor else asyncio.sleep(0, []))
@@ -1197,7 +1234,7 @@ async def _drop_calendar_event(checkin: Dict[str, Any]) -> None:
 
 async def _group_addresses(project: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
     """Each member's name and the addresses they hear from us at."""
-    roster = await _bootcamp()
+    roster = await _people()
     return [(roster[u]["name"], [a.strip() for a in roster[u]["to"].split(",") if a.strip()])
             for u in project.get("members") or [] if u in roster and roster[u]["to"]]
 
@@ -1378,7 +1415,7 @@ async def message_group(project_id: str, req: GroupMessageIn, user: User = Depen
     chosen = members if req.members is None else [u for u in members if u in set(req.members)]
     if not chosen:
         raise HTTPException(400, "Choose at least one member of the group")
-    roster = await _bootcamp()
+    roster = await _people()
     people = [(roster[u]["name"], [a.strip() for a in roster[u]["to"].split(",") if a.strip()])
               for u in chosen if u in roster and roster[u]["to"]]
     if not people:
@@ -1761,7 +1798,8 @@ def attendance_percents(registers: Dict[str, Dict[str, str]]) -> Dict[str, Optio
 def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, Any]],
                   roster: Dict[str, Dict[str, str]], decisions: Dict[str, Dict[str, Any]],
                   attendance: Optional[Dict[str, Optional[int]]] = None) -> Dict[str, Any]:
-    """The averages per group and the ranking of every Bootcamp member."""
+    """The averages per group and the ranking of everyone in the Bootcamp,
+    including those since converted to Analyst."""
     attendance = attendance or {}
     by_project: Dict[str, List[Dict[str, Any]]] = {}
     for s in scores:
@@ -1774,6 +1812,8 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
     group_of = {u: pid for pid, p in projects.items() for u in p.get("members") or []}
     rows = []
     for uid, person in roster.items():
+        if not (person.get("current", True) or person.get("converted")):
+            continue                       # left the Bootcamp without converting
         pid = group_of.get(uid)
         sheets = by_project.get(pid, []) if pid else []
         marks = [m for m in (sheet_score(s, uid) for s in sheets) if m is not None]
@@ -1787,6 +1827,7 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
                      "score": mean(marks),
                      "attendance": attendance.get(uid),
                      "extra": uid in EXTRA_CREDIT,
+                     "converted": bool(person.get("converted")),
                      "final": final_score(mean(marks), attendance.get(uid), uid),
                      "decision": d.get("decision"),
                      "decided_by": (d.get("by_name") or "") if d.get("decision") else "",
@@ -1825,7 +1866,7 @@ async def judging(user: User = Depends(require_editor)):
         groups.append({
             "id": pid, "name": p.get("name") or "", "slot": slot, "slot_label": labels.get(slot, ""),
             "members": [{"uid": u, "name": roster.get(u, {}).get("name", "(no longer in the Bootcamp)"),
-                         "attendance": attendance.get(u)}
+                         "attendance": attendance.get(u), "converted": bool(roster.get(u, {}).get("converted"))}
                         for u in p.get("members") or []],
             "mine": {k: own.get(k) for k in (*RUBRIC, "individual", "overall", "comment")} if own else None,
             "notes": notes.get(pid, []),
@@ -1842,7 +1883,8 @@ async def judging(user: User = Depends(require_editor)):
             "max_overall": OVERALL_MAX,
             "weights": FINAL_WEIGHTS,
             "groups": groups, "ranking": ranking, "me": uid,
-            "counts": {d: sum(1 for r in table["ranking"] if r["decision"] == d) for d in DECISION_VALUES}}
+            "counts": {d: sum(1 for r in ranking if r["decision"] == d and not r["converted"])
+                       for d in DECISION_VALUES}}
 
 
 class ScoreIn(BaseModel):

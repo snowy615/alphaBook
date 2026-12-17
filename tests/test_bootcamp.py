@@ -594,7 +594,10 @@ class TestAttendance:
         roster.collections["users"]["bc2"]["membership"] = mb.M_MEMBER
         bc._bootcamp_cache.clear()
         names = [m["name"] for m in run(bc.attendance(ANALYST))["members"]]
-        assert "(no longer in the Bootcamp)" in names
+        assert "Ben Ng" in names                       # under their own name
+        del roster.collections["users"]["bc2"]         # ...unless the account itself is gone
+        bc._bootcamp_cache.clear()
+        assert "(no longer in the Bootcamp)" in [m["name"] for m in run(bc.attendance(ANALYST))["members"]]
         _mark(S1, {"bc2": None})                       # and their mark can still be cleared
 
 
@@ -1117,6 +1120,39 @@ class TestJudging:
         assert bc.final_score(12, None, "x") == 68                    # no attendance marked counts as 0
         assert bc.final_score(None, 100, ivan) is None                # no pitch score: unranked
         assert set(bc.EXTRA_CREDIT.values()) == {"Ivan Bakhturin", "Fraser de Rivaz"}
+
+    def _convert(self, uid, membership=mb.M_QUANT_ANALYST):
+        db_module.db.collections["users"][uid]["membership"] = membership
+        bc._bootcamp_cache.clear()
+        bc._profile_cache.clear()
+
+    def test_someone_made_an_analyst_stays_in_the_judging_as_converted(self, judges):
+        _score(ANALYST, judges, individual={"bc1": 1.5})
+        run(bc.set_decision("bc1", bc.DecisionIn(decision="accept"), ANALYST))
+        before = {r["uid"]: r for r in run(bc.judging(ANALYST))["ranking"]}
+        self._convert("bc1")
+        out = run(bc.judging(ANALYST))
+        after = {r["uid"]: r for r in out["ranking"]}
+        assert set(after) == set(before)
+        assert after["bc1"] == {**before["bc1"], "converted": True}                  # same name, score, rank, flag
+        assert not after["bc2"]["converted"]
+        assert out["counts"]["accept"] == 0                                          # counted as converted instead
+        members = {m["uid"]: m for g in out["groups"] for m in g["members"]}
+        assert members["bc1"]["name"] == before["bc1"]["name"] and members["bc1"]["converted"]
+        assert "bc1" not in run(bc._bootcamp())                                      # Bootcamp-wide emails leave them out
+
+    def test_bootcamp_members_arent_told_who_converted(self, judges):
+        name = run(bc._roster())["bc1"]["name"]
+        self._convert("bc1")
+        seen = run(bc.list_projects(User(id="bc2", username="ben")))
+        rows = [m for p in seen["projects"] for m in p["members"]]
+        assert name in [m["name"] for m in rows] and all("converted" not in m for m in rows + seen["undecided"])
+
+    def test_leaving_without_converting_drops_out_of_the_ranking(self, judges):
+        self._convert("bc1", mb.M_MEMBER)
+        out = run(bc.judging(ANALYST))
+        assert "bc1" not in [r["uid"] for r in out["ranking"]]
+        assert all("no longer" not in m["name"] for g in out["groups"] for m in g["members"])
 
     def test_the_ranking_is_by_final_score(self):
         roster = {"u1": {"name": "A", "email": ""}, "u2": {"name": "B", "email": ""}}

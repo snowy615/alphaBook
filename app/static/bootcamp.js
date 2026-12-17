@@ -1059,6 +1059,7 @@
 
   function flagButtons(uid) {
     const r = jd.ranking.find((x) => x.uid === uid) || {};
+    if (r.converted) return `<span class="bc-jd-flags"><span class="bc-jd-converted" title="Now an Analyst">Converted</span></span>`;
     const tip = r.decision ? `${r.decision === "accept" ? "Accepted" : "Rejected"} by ${esc(r.decided_by)}. Click again to clear.` : "";
     return `<span class="bc-jd-flags">
       <button type="button" class="bc-jd-flag is-accept${r.decision === "accept" ? " is-on" : ""}" data-jd="flag" data-uid="${esc(uid)}" data-v="accept"
@@ -1072,20 +1073,22 @@
 
   function rankingHtml() {
     const rows = jd.ranking;
-    const undecided = rows.length - jd.counts.accept - jd.counts.reject;
+    const converted = rows.filter((r) => r.converted).length;
+    const undecided = rows.length - converted - jd.counts.accept - jd.counts.reject;
     return `<div class="card bc-jd-head">
         <div class="bc-pj-top"><h3>Ranking</h3>
-          <span class="bc-meta">${jd.counts.accept} accept · ${jd.counts.reject} reject · ${undecided} undecided</span>
+          <span class="bc-meta">${converted ? `${converted} converted · ` : ""}${jd.counts.accept} accept · ${jd.counts.reject} reject · ${undecided} undecided</span>
           <button class="btn ghost" data-jd="csv" type="button">Download CSV</button></div>
         <p class="bc-hint">Ranked by <strong>Final</strong> (out of 100): ${Math.round(jd.weights.pitch * 100)}% pitch,
           ${Math.round(jd.weights.attendance * 100)}% attendance and ${Math.round(jd.weights.extra * 100)}% extra credit (marked ★).
           Pitch is the average of the scores Analysts gave them, out of ${fmt(jd.max_overall)}. Type a number in
           <strong>Your score</strong> (out of ${fmt(jd.max_overall)}) to score someone directly: it replaces your rubric
-          score for them. Accept and reject are flags only: nothing happens to anyone's account until decisions are released.</p>
+          score for them. Accept and reject are flags only: they don't change anyone's account.
+          <strong>Converted</strong> means they're an Analyst now.</p>
         <div class="bc-jd-scroll"><table class="bc-jd-rank"><thead><tr>
           <th class="num">#</th><th>Name</th><th class="bc-jd-hide-sm">Group</th>          <th class="num bc-jd-hide-sm">Team</th><th class="num bc-jd-hide-sm">Bonus</th><th class="num">Pitch</th><th class="num">Final</th><th class="num">Your score</th><th>Flag</th>
         </tr></thead><tbody>${rows.map((r) => `
-          <tr class="${r.decision ? `is-${r.decision}` : ""}">
+          <tr class="${r.converted ? "is-accept" : r.decision ? `is-${r.decision}` : ""}">
             <td class="num">${r.rank ?? "—"}</td>
             <td>${esc(r.name)}${attTag(r.attendance)}${r.extra ? ' <span class="bc-jd-star" title="Extra credit">★</span>' : ""}</td>
             <td class="bc-jd-hide-sm">${esc(r.project) || '<span class="msp-muted">no group</span>'}</td>
@@ -1206,8 +1209,8 @@
 
   function judgingCsv() {
     const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
-    const lines = [["Rank", "Name", "Email", "Attendance %", "Extra credit", "Group", "Team", "Bonus", "Pitch", "Final", "Flag"].join(",")];
-    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.attendance, r.extra ? "yes" : "", r.project, r.team, r.bonus, r.score, r.final, r.decision].map(q).join(",")));
+    const lines = [["Rank", "Name", "Email", "Attendance %", "Extra credit", "Group", "Team", "Bonus", "Pitch", "Final", "Flag", "Converted"].join(",")];
+    jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.attendance, r.extra ? "yes" : "", r.project, r.team, r.bonus, r.score, r.final, r.decision, r.converted ? "yes" : ""].map(q).join(",")));
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
     a.download = "bootcamp-ranking.csv";
@@ -1311,7 +1314,7 @@
         if (!row) return;
         const before = { decision: row.decision, decided_by: row.decided_by };
         const next = row.decision === b.dataset.v ? null : b.dataset.v;
-        const recount = () => { jd.counts = { accept: 0, reject: 0 }; jd.ranking.forEach((r) => { if (r.decision) jd.counts[r.decision] += 1; }); };
+        const recount = () => { jd.counts = { accept: 0, reject: 0 }; jd.ranking.forEach((r) => { if (r.decision && !r.converted) jd.counts[r.decision] += 1; }); };
         jdSeq++;                                                      // an older refresh mustn't undo this
         row.decision = next;                                          // shows at once
         recount();
