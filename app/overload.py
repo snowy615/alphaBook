@@ -58,6 +58,7 @@ class _Load:
         self.shed: Dict[str, int] = {"polls": 0, "all": 0}
         self.done: Deque[Tuple[float, float, int]] = deque(maxlen=50000)   # (finished at, seconds, status)
         self.lag = 0.0                  # how late the last timer fired, seconds
+        self.idle = 0                   # bumped each time the last request in progress finishes
         self.peak_lag = 0.0
         self._watcher = None
 
@@ -69,8 +70,15 @@ class _Load:
     async def _watch(self) -> None:
         loop = asyncio.get_running_loop()
         while True:
-            t = loop.time()
+            t, idle, busy = loop.time(), self.idle, self.in_flight > 0
             await asyncio.sleep(LAG_TICK)
+            if not busy or idle != self.idle or self.in_flight == 0:
+                # Idle for some of the tick. Cloud Run gives the instance CPU only
+                # while a request is in progress, so an idle timer fires seconds
+                # late; that isn't load, and a server with nothing to do can't be
+                # overloaded.
+                self.lag = 0.0
+                continue
             late = max(0.0, loop.time() - t - LAG_TICK)
             # Rise at once, fall gently, so one quiet tick doesn't reopen the gate mid-storm.
             self.lag = late if late > self.lag else 0.7 * self.lag + 0.3 * late
@@ -117,6 +125,8 @@ class OverloadMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         load.watch()
+        if load.in_flight == 0:
+            load.lag = 0.0              # it was idle: any lag on record is the CPU being parked
         path, method = scope.get("path", ""), scope.get("method", "GET")
         if not path.startswith(NEVER_SHED):
             if load.in_flight >= SHED_ALL_AT:
@@ -139,6 +149,8 @@ class OverloadMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             load.in_flight -= 1
+            if load.in_flight == 0:
+                load.idle += 1
             now = time.monotonic()
             load.done.append((now, now - started, status["code"]))
 
