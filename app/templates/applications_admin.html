@@ -553,11 +553,6 @@
   <div class="container" style="max-width: 1080px;">
     <div id="msg" class="msp-msg hidden"></div>
 
-    {% if not rows %}
-      <div class="card msp-panel"><div class="msp-panel-body">
-        <p class="apa-empty">Nobody has applied yet.</p>
-      </div></div>
-    {% else %}
 
     {# Which tab an application sits under. "Started" is everyone who has
        begun but not yet submitted; "CV screen" is submitted and awaiting a
@@ -1137,7 +1132,6 @@
       </div>
     </div>
     {% endfor %}
-    {% endif %}
   </div>
 
     <div class="sc-overlay hidden" id="scOverlay" role="dialog" aria-modal="true" aria-labelledby="scTitle">
@@ -2219,7 +2213,7 @@
     // below it never disagree.
     (function () {
       const searchEl = document.getElementById("apaSearch");
-      if (!searchEl) return;   // nobody has applied yet, so there's nothing to filter
+      if (!searchEl) return;
       let items = Array.from(document.querySelectorAll(".apa-item"));
       const tabs = Array.from(document.querySelectorAll(".apa-stage-tab"));
       const noneEl = document.getElementById("apaNone");
@@ -2315,6 +2309,7 @@
           tab.querySelector(".n").textContent = n;
         });
         const shown = items.some((el) => el.tagName === "TR" && !el.classList.contains("hidden"));
+        noneEl.textContent = q ? "No applicants match." : "No applicants at this stage.";
         noneEl.classList.toggle("hidden", shown);
         countYears();
         saveView();
