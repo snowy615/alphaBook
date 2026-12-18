@@ -1220,22 +1220,30 @@ class TestJudging:
 
     def test_members_cannot_see_or_score(self, judges):
         import inspect
-        for endpoint in (bc.judging, bc.score_project, bc.withdraw_score, bc.set_decision):
+        assert inspect.signature(bc.judging).parameters["user"].default.dependency is bc.require_judging_reader
+        for endpoint in (bc.score_project, bc.withdraw_score, bc.score_member, bc.set_decision):
             assert inspect.signature(endpoint).parameters["user"].default.dependency is bc.require_judge
         with pytest.raises(HTTPException) as exc:
             run(bc.require_judge(CAMPER))
         assert exc.value.status_code == 403
 
-    def test_closed_judging_is_for_admins_only(self, judges, monkeypatch):
+    def test_locked_judging_can_be_seen_but_not_changed(self, judges, monkeypatch):
+        _score(ANALYST, judges)
         monkeypatch.setattr(bc, "JUDGING_OPEN", False)
-        with pytest.raises(HTTPException) as exc:
-            run(bc.require_judge(ANALYST))
-        assert exc.value.status_code == 403
-        assert run(bc.require_judge(ADMIN)) is ADMIN
-        assert run(bc.list_posts(ANALYST))["can_judge"] is False
+        for who in (ANALYST, ADMIN):                                  # nobody can change it, admins included
+            with pytest.raises(HTTPException) as exc:
+                run(bc.require_judge(who))
+            assert exc.value.status_code == 403
+        out = run(bc.judging(ANALYST))                                # but every Analyst can still look
+        assert out["locked"] is True and any(g["id"] == judges for g in out["groups"])
+        posts = run(bc.list_posts(ANALYST))
+        assert posts["can_judge"] is True and posts["judging_locked"] is True
+        with pytest.raises(HTTPException):
+            run(bc.require_judging_reader(CAMPER))                    # members still can't
         monkeypatch.setattr(bc, "JUDGING_OPEN", True)
         assert run(bc.require_judge(ANALYST)) is ANALYST
-        assert run(bc.list_posts(ANALYST))["can_judge"] is True
+        assert run(bc.judging(ANALYST))["locked"] is False
+        assert run(bc.list_posts(ANALYST))["judging_locked"] is False
 
     def test_accept_and_reject_are_flags_that_can_change(self, judges):
         run(bc.set_decision("bc1", bc.DecisionIn(decision="accept"), ANALYST))

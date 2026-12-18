@@ -217,14 +217,24 @@ async def require_editor(user: User = Depends(current_user_cached)) -> User:
 
 # Judging the mini-projects is open to every Analyst while a Bootcamp is being
 # judged. Bootcamp 2026's judging is over and archived (app/archive.py), so
-# it's closed: admins only, who see it under Past Bootcamps. Set True for the
-# next cohort's judging (after clearing the collections: see archive.py).
+# it's locked: every Analyst still sees the Judging page, read-only, but no
+# one (admins included) can score, withdraw or flag. Set True for the next
+# cohort's judging (after clearing the collections: see archive.py).
 JUDGING_OPEN = False
 
 
+async def require_judging_reader(user: User = Depends(current_user_cached)) -> User:
+    """Who can open the Judging page: every Analyst (and admin), locked or not."""
+    if await access_of(user) != ACCESS_EDITOR:
+        raise HTTPException(403, "Judging is for Analysts.")
+    return user
+
+
 async def require_judge(user: User = Depends(current_user_cached)) -> User:
-    if await access_of(user) != ACCESS_EDITOR or not (JUDGING_OPEN or user.is_admin):
-        raise HTTPException(403, "Judging is closed. Past Bootcamps' judging is in the admins' archive.")
+    """Who can change judging: an Analyst, and only while it's open."""
+    await require_judging_reader(user)
+    if not JUDGING_OPEN:
+        raise HTTPException(403, "Judging is locked for now.")
     return user
 
 
@@ -350,7 +360,7 @@ async def list_posts(user: User = Depends(require_reader)):
     posts = [_view(d.id, d.to_dict() or {}, editor) for d in docs]
     posts.sort(key=lambda p: p["created_at"] or "", reverse=True)
     out = {"can_edit": editor, "posts": posts, "sessions": bootcamp_schedule(),
-           "can_judge": editor and JUDGING_OPEN}
+           "can_judge": editor, "judging_locked": not JUDGING_OPEN}
     if editor:
         out["member_count"] = len(members)
     if user.is_admin:                      # archived Bootcamps (app/archive.py), admins only
@@ -1859,7 +1869,7 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
 
 
 @router.get("/judging")
-async def judging(user: User = Depends(require_judge)):
+async def judging(user: User = Depends(require_judging_reader)):
     """Everything an Analyst needs to judge: the rubric, the groups in
     presentation order with your own scores, and the ranking."""
     uid = str(user.id)
@@ -1899,7 +1909,7 @@ async def judging(user: User = Depends(require_judge)):
             "max_team": team_score({k: max(v[0]) for k, v in RUBRIC.items()}), "max_individual": max_individual(),
             "max_overall": OVERALL_MAX,
             "weights": FINAL_WEIGHTS,
-            "groups": groups, "ranking": ranking, "me": uid,
+            "groups": groups, "ranking": ranking, "me": uid, "locked": not JUDGING_OPEN,
             "counts": {d: sum(1 for r in ranking if r["decision"] == d and not r["converted"])
                        for d in DECISION_VALUES}}
 

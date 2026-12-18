@@ -1179,7 +1179,9 @@
 
   function drawJudgingNow() {
     const scored = jd.groups.filter((g) => g.mine).length;
-    $("#judgingView").innerHTML = `<div class="card bc-jd-head"><h3>Mini-project pitch judging</h3>
+    $("#judgingView").innerHTML = `${jd.locked ? `<div class="bc-jd-locked" role="note"><strong>🔒 Judging is locked.</strong>
+        You can look through the page, but scores, notes and flags can't be changed until it reopens.</div>` : ""}
+      <div class="card bc-jd-head"><h3>Mini-project pitch judging</h3>
         <p class="bc-hint">15-minute presentation and 5-minute Q&A. Score each group once on A–D and P, then give each member
           a bonus (E), or give anyone an overall score out of ${fmt(jd.max_overall)} instead. Every Analyst scores
           separately and the scores are averaged. Members can't see any of this.</p>
@@ -1189,6 +1191,13 @@
       <h4 class="evt-section-title" style="font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:22px 0 10px;">
         Groups, in presentation order</h4>
       ${jd.groups.map(groupHtml).join("") || '<p class="bc-empty">No groups yet.</p>'}`;
+    if (jd.locked) {                       // look, don't touch: everything but opening groups and the CSV
+      $("#judgingView").querySelectorAll("input, textarea, button").forEach((el) => {
+        if (el.dataset.jd === "open" || el.dataset.jd === "csv") return;
+        el.disabled = true;
+        if (el.tagName === "TEXTAREA") el.readOnly = true;
+      });
+    }
   }
 
   // Only the newest answer is drawn: a slow older one can't overwrite it.
@@ -1221,7 +1230,7 @@
   // A score typed in the ranking is saved when you leave the box or press Enter.
   document.addEventListener("change", async (e) => {
     const box = e.target.closest("[data-jd-quick]");
-    if (!box || !jd) return;
+    if (!box || !jd || jd.locked) return;
     const uid = box.dataset.jdQuick, raw = box.value.trim();
     const value = raw === "" ? null : Number(raw);
     if (value != null && !(Number.isFinite(value) && value >= 0 && value <= jd.max_overall)) {
@@ -1250,6 +1259,7 @@
   });
 
   document.addEventListener("input", (e) => {
+    if (jd && jd.locked) return;
     const ov = e.target.closest("[data-jd-overall]");
     if (ov && jd) {
       const g = jd.groups.find((x) => x.id === ov.dataset.jdOverall);
@@ -1282,6 +1292,7 @@
     const g = gid ? jd.groups.find((x) => x.id === gid) : null;
     if (act === "open") { jdOpen.has(gid) ? jdOpen.delete(gid) : jdOpen.add(gid); drawJudging(); return; }
     if (act === "csv") { judgingCsv(); return; }
+    if (jd.locked) return;
     if (act === "pick" && g) {
       const d = scoreDraft(g), v = Number(b.dataset.v);
       if (b.dataset.uid) d.individual[b.dataset.uid] = d.individual[b.dataset.uid] === v ? 0 : v;
