@@ -160,21 +160,20 @@
 
   function renderChoose(state) {
     cvScreen = null;   // a fresh application starts the CV step with a clean decision
-    if (!state.new_applications_open) {
-      $("#app").innerHTML = panel("Applications are closed", `
-        <p class="msp-muted" style="margin-top:0;">New applications closed at midnight on Wednesday 14 October.
-        Thank you for your interest in Alpha Fund; we hope to see you apply in a future round.</p>`);
-      return;
-    }
+    // Once applications close the page still shows the full setup (the
+    // programmes, how it works, the confirmations) so people can see what
+    // applying involves, but every control is greyed out and nothing submits.
+    const closed = !state.new_applications_open;
+    const off = closed ? "disabled" : "";
     const disabled = new Set(state.disabled_programmes || []);
     const options = (state.programmes || []).map((p) => {
-      const isDisabled = disabled.has(p);
+      const isDisabled = closed || disabled.has(p);
       return `
       <label class="apl-choice${isDisabled ? " is-disabled" : ""}" data-programme="${esc(p)}">
         <input type="radio" name="programme" value="${esc(p)}" ${isDisabled ? "disabled" : ""}>
         <strong>${esc(p)}</strong>
         <span class="apl-blurb">${esc(PROGRAMME_BLURB[p] || "")}</span>
-        ${isDisabled ? '<span class="apl-soon">Applications use a separate form, not currently open on this platform.</span>' : ""}
+        ${disabled.has(p) ? '<span class="apl-soon">Applications use a separate form, not currently open on this platform.</span>' : ""}
       </label>`;
     }).join("");
 
@@ -193,7 +192,7 @@
     const oxfordField = state.needs_oxford_email ? `
       <div class="field-group" style="margin-top:16px;">
         <label>Your Oxford email</label>
-        <input type="email" id="oxfordEmail" placeholder="you@some-college.ox.ac.uk"
+        <input type="email" id="oxfordEmail" ${off} placeholder="you@some-college.ox.ac.uk"
                value="${esc(state.oxford_email || "")}">
         <p class="apl-hint" id="oxfordHint">
           Your account is signed up with ${state.account_email ? esc(state.account_email) : "a non-Oxford address"}.
@@ -205,12 +204,15 @@
     // already established when their membership was granted.
     const studentConfirm = isGeneralPublic ? `
       <label class="apl-ack" style="margin-top:16px;">
-        <input type="checkbox" id="confirmOxfordStudent">
+        <input type="checkbox" id="confirmOxfordStudent" ${off}>
         <span>I confirm I am currently studying at the University of Oxford. Applications
           from anyone else will not be considered eligible.</span>
       </label>` : "";
 
     $("#app").innerHTML = panel("Apply to Alpha Fund", `
+      ${closed ? `<div class="apl-closed" role="note"><strong>Applications are closed.</strong> New applications
+        closed at midnight on Wednesday 14 October. Thank you for your interest in Alpha Fund; we hope to see
+        you apply in a future round.</div>` : ""}
       ${categoryBanner}
       ${state.event_signup === "fast_track" ? "" : `<p class="msp-muted" style="margin-top:0;">
         Pick the programme you want. Next, register for the outreach event if you'd like to,
@@ -230,12 +232,13 @@
       ${options}
       ${oxfordField}
       <label class="apl-ack" style="margin-top:16px;">
-        <input type="checkbox" id="confirmOneTrack">
+        <input type="checkbox" id="confirmOneTrack" ${off}>
         <span>I understand I can apply to either Quant or Fundamental, not both, and I'm only
           applying to this one.</span>
       </label>
       ${studentConfirm}
-      <button class="btn primary" id="applyBtn" style="margin-top:16px;" disabled>Continue</button>`);
+      <button class="btn primary" id="applyBtn" style="margin-top:16px;" disabled>${closed ? "Applications are closed" : "Continue"}</button>`, closed ? "Closed" : "");
+    if (closed) return;
 
     function refreshApplyBtn() {
       const okStudent = !isGeneralPublic || $("#confirmOxfordStudent").checked;
@@ -1403,6 +1406,7 @@
               Please submit it by then.`;
     else if (newApp) html = state.new_applications_open
       ? `<strong>New applications close at ${esc(state.new_close_label)}.</strong>`
+      : state.status === "none" ? ""   // the greyed-out programme page carries its own closed notice
       : `<strong>Applications are now closed.</strong> New applications closed at midnight on Wednesday 14 October.`;
     else if (state.status === "cv" || state.status === "oa_ready") html = state.started_applications_open
       ? `<strong>Please submit your application by ${esc(state.started_close_label)}.</strong> Applications not
