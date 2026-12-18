@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ title }} (archive) - {{ app_name }}</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/theme.js"></script>
+  <style>
+    .ar-note { color: var(--muted); font-size: 13.5px; margin: 4px 0 16px; }
+    .ar-tabs { display: flex; border: 1px solid var(--border-strong); width: max-content; max-width: 100%; margin: 0 0 14px; }
+    .ar-tab { font: inherit; font-size: 13.5px; padding: 6px 14px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+    .ar-tab + .ar-tab { border-left: 1px solid var(--border-strong); }
+    .ar-tab.is-on { background: var(--brand-wash); color: var(--brand); font-weight: 600; }
+    .ar-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
+    .ar-bar input { max-width: 260px; }
+    .ar-bar .ar-right { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+    .ar-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+    .ar-chip { font-size: 12.5px; padding: 3px 9px; border: 1px solid var(--border-strong); color: var(--muted); white-space: nowrap; }
+    .ar-chip b { color: var(--text); }
+    .ar-scroll { overflow-x: auto; }
+    .ar-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+    .ar-table th, .ar-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+    .ar-table th { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }
+    .ar-table .num { text-align: right; white-space: nowrap; }
+    .ar-row { cursor: pointer; }
+    .ar-row:hover td { background: color-mix(in srgb, var(--brand) 5%, transparent); }
+    .ar-detail td { background: var(--panel); }
+    .ar-detail h4 { margin: 10px 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    .ar-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.5; margin: 0 0 8px; }
+    .ar-review { border-left: 3px solid var(--border-strong); padding: 6px 10px; margin: 6px 0; }
+    .ar-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap;
+               border: 1px solid var(--border-strong); color: var(--muted); }
+    .ar-pill.accepted, .ar-pill.accept, .ar-pill.converted { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent);
+               background: color-mix(in srgb, var(--green) 12%, transparent); }
+    .ar-pill.rejected, .ar-pill.reject { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent);
+               background: color-mix(in srgb, var(--red) 10%, transparent); }
+    .ar-group { margin-bottom: 14px; }
+    .ar-group-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: baseline; padding: 12px 16px 0; }
+    .ar-group-head h3 { margin: 0; font-size: 16px; }
+    .ar-group-body { padding: 4px 16px 14px; }
+    .ar-muted { color: var(--muted); }
+    .hidden { display: none !important; }
+    @media (max-width: 640px) { .ar-hide-sm { display: none; } .ar-bar .ar-right { margin-left: 0; } }
+  </style>
+</head>
+
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <a href="/" class="brand-link">
+        <div class="logo"><img src="/static/alphabook.png" alt="AlphaBook" class="logo-img"></div>
+        <div class="titles">
+          <h1>{{ app_name }}</h1>
+          <div class="subtitle">Archive</div>
+        </div>
+      </a>
+    </div>
+    <div class="actions">
+      <a href="/bootcamp" class="btn ghost">Bootcamp page</a>
+    </div>
+  </div>
+
+  <div class="container" style="max-width: 1100px;">
+    <div class="msp-hero">
+      <h2>{{ title }} <span class="ar-muted" style="font-weight:400;">(past)</span></h2>
+      <p class="ar-note" id="lede">Admins only. Applications with every reviewer's scores, comments and the decision,
+        and the Bootcamp's judging, as they were when archived. Nothing here can be changed.</p>
+    </div>
+    <div id="msg" class="msp-msg hidden"></div>
+    <div class="ar-tabs" role="tablist">
+      <button type="button" class="ar-tab is-on" data-view="apps" role="tab" aria-selected="true">Applications</button>
+      <button type="button" class="ar-tab" data-view="judging" role="tab" aria-selected="false">Judging</button>
+    </div>
+    <div id="appsView"><p class="ar-muted">Loading…</p></div>
+    <div id="judgingView" class="hidden"></div>
+  </div>
+
+  <script>window.ARCHIVE_KEY = {{ key | tojson }};</script>
+  <script src="/static/archive.js?v=1"></script>
+</body>
+
+</html>

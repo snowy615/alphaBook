@@ -140,6 +140,24 @@ async def require_reviewer(user: User = Depends(current_user)) -> User:
     raise HTTPException(403, "The application review page is open to Analyst members and admins")
 
 
+# An application from a past cycle is moved to the archive (app/archive.py):
+# a frozen copy lives under archives/<key>, and the live record (which is also
+# the applicant's own) is marked ``archived: <key>``. Archived applications
+# leave the review page, and only admins can open them, there or in the archive.
+ARCHIVED = "archived"
+
+
+def is_archived(application: Optional[Dict[str, Any]]) -> bool:
+    return bool((application or {}).get(ARCHIVED))
+
+
+async def require_live_reviewer(user_id: str, reviewer: User = Depends(require_reviewer)) -> User:
+    """require_reviewer, and for an archived application, an admin."""
+    if not reviewer.is_admin and is_archived(await _load(user_id)):
+        raise HTTPException(403, "That application has been archived. Only admins can open it now.")
+    return reviewer
+
+
 # ── Clocks (seconds) ─────────────────────────────────────────────────────────
 # "Motivation" and "estimation" are the historical field/section names —
 # kept as-is so existing stored applications (oa.motivation / oa.estimation)
@@ -2110,7 +2128,8 @@ async def _list_reviewers() -> List[Dict[str, str]]:
     return out
 
 
-async def _ranked_rows(viewer_id: str, only: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+async def _ranked_rows(viewer_id: str, only: Optional[List[str]] = None,
+                       archived: Optional[List[Tuple[str, Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
     """Every applicant, ranked by CV round score (the CV screen's ranking) —
     shared by the admin page and the Excel export so the two never disagree.
 
@@ -2125,19 +2144,22 @@ async def _ranked_rows(viewer_id: str, only: Optional[List[str]] = None) -> List
     Someone nobody has finished scoring sorts to the bottom rather than
     reading as a zero, since they haven't had their turn.
     """
-    if only is not None:
+    if archived is not None:
+        # A past cycle's frozen copy (the archive page): as it was, nothing resolved.
+        applications = list(archived)
+    elif only is not None:
         # Just these applicants (the page refreshing the cards it acted on):
         # a read each, rather than every application.
-        applications = [(uid, a) for uid in only if (a := await _load(uid)) is not None]
+        applications = [(uid, a) for uid in only if (a := await _load(uid)) is not None and not is_archived(a)]
     else:
         docs = await db_module.db.collection(COLLECTION).get()
-        applications = [(d.id, d.to_dict() or {}) for d in docs]
+        applications = [(d.id, a) for d in docs if not is_archived(a := d.to_dict() or {})]
     # An assessment only closes itself when the candidate's own page checks
     # in after the clock runs out, so someone who walked away mid-sitting
     # would read "sitting now" here forever. Close those out on the way past
     # (submitting whatever was saved, and sending the usual confirmation).
     for uid, application in applications:
-        if application.get("status") == S_OA_ACTIVE:
+        if archived is None and application.get("status") == S_OA_ACTIVE:
             await _resolve_and_notify(uid, application)
     rows = [_review_row(uid, application, viewer_id=viewer_id) for uid, application in applications]
     await _use_real_names(rows)
@@ -2355,8 +2377,12 @@ async def export_applications(reviewer: User = Depends(require_reviewer)):
     Open to the same audience as the admin page itself — anyone who can read
     this on screen can already see everything that ends up in the file.
     """
-    rows = await _ranked_rows(str(reviewer.id))
+    return export_workbook(await _ranked_rows(str(reviewer.id)),
+                           f"alpha_fund_applicants_{_now().strftime('%Y%m%d')}.xlsx")
 
+
+def export_workbook(rows: List[Dict[str, Any]], filename: str) -> StreamingResponse:
+    """The review page's spreadsheet for these rows (also the archive's)."""
     wb = Workbook()
     ws = wb.active
     ws.title = "Applicants"
@@ -2445,7 +2471,6 @@ async def export_applications(reviewer: User = Depends(require_reviewer)):
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
-    filename = f"alpha_fund_applicants_{_now().strftime('%Y%m%d')}.xlsx"
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2454,7 +2479,7 @@ async def export_applications(reviewer: User = Depends(require_reviewer)):
 
 
 @router.get("/admin/{user_id}/cv", include_in_schema=False)
-async def applicant_cv(user_id: str, reviewer: User = Depends(require_reviewer)):
+async def applicant_cv(user_id: str, reviewer: User = Depends(require_live_reviewer)):
     """Stream an applicant's CV for review."""
     if not db_module.bucket:
         raise HTTPException(500, "Storage not configured")
@@ -2516,7 +2541,7 @@ def _checked_interview_rubric(raw: Dict[str, Optional[int]]) -> Dict[str, int]:
 
 
 @router.post("/admin/{user_id}/score")
-async def submit_score(user_id: str, payload: ReviewScore, reviewer: User = Depends(require_reviewer)):
+async def submit_score(user_id: str, payload: ReviewScore, reviewer: User = Depends(require_live_reviewer)):
     """
     Save this reviewer's scores and comments for one applicant.
 
@@ -2575,7 +2600,7 @@ async def submit_score(user_id: str, payload: ReviewScore, reviewer: User = Depe
 
 @router.post("/admin/{user_id}/interview")
 async def schedule_interview(user_id: str, payload: ScheduleInterview,
-                              reviewer: User = Depends(require_reviewer)):
+                              reviewer: User = Depends(require_live_reviewer)):
     """
     Schedule an interview: open to any reviewer, not just admins, since
     deciding *who* interviews someone is exactly the kind of call a Quant
@@ -3237,7 +3262,7 @@ async def _send_interview_scheduled_email(application: dict, interview: dict,
 
 
 @router.post("/admin/{user_id}/decide")
-async def decide(user_id: str, payload: Decision, reviewer: User = Depends(require_reviewer)):
+async def decide(user_id: str, payload: Decision, reviewer: User = Depends(require_live_reviewer)):
     """
     Move an application to shortlisted, accepted or rejected.
 
@@ -3324,7 +3349,7 @@ async def decide(user_id: str, payload: Decision, reviewer: User = Depends(requi
 
 
 @router.post("/admin/{user_id}/message")
-async def message_applicant(user_id: str, req: ApplicantMessage, reviewer: User = Depends(require_reviewer)):
+async def message_applicant(user_id: str, req: ApplicantMessage, reviewer: User = Depends(require_live_reviewer)):
     """Email one applicant a message a reviewer has written, from the fund's
     address, signed with the reviewer's name. Every message is kept on the
     application so the other reviewers can see what was said."""
@@ -3433,7 +3458,7 @@ def _moved_to_bootcamp_email(application: dict, moved_from: str, moved_to: str,
 
 
 @router.post("/admin/{user_id}/move-to-bootcamp")
-async def move_to_bootcamp(user_id: str, reviewer: User = Depends(require_reviewer)):
+async def move_to_bootcamp(user_id: str, reviewer: User = Depends(require_live_reviewer)):
     """
     Move an Analyst application to the matching Bootcamp, and email them.
 
@@ -3446,7 +3471,7 @@ async def move_to_bootcamp(user_id: str, reviewer: User = Depends(require_review
 
 
 @router.post("/admin/{user_id}/move-to-analyst")
-async def move_to_analyst(user_id: str, reviewer: User = Depends(require_reviewer)):
+async def move_to_analyst(user_id: str, reviewer: User = Depends(require_live_reviewer)):
     """Move a Bootcamp application to the matching Analyst track, and email
     them. The mirror of move_to_bootcamp, on the same terms."""
     return await _move_programme(user_id, reviewer, ANALYST_FOR_BOOTCAMP, "moved_to_analyst",
@@ -3542,7 +3567,7 @@ class WaitlistMark(BaseModel):
 
 
 @router.post("/admin/{user_id}/waitlist")
-async def mark_waitlist(user_id: str, payload: WaitlistMark, reviewer: User = Depends(require_reviewer)):
+async def mark_waitlist(user_id: str, payload: WaitlistMark, reviewer: User = Depends(require_live_reviewer)):
     application = await _load(user_id)
     if application is None:
         raise HTTPException(404, "No such application")
@@ -3557,7 +3582,7 @@ async def mark_waitlist(user_id: str, payload: WaitlistMark, reviewer: User = De
 
 
 @router.post("/admin/{user_id}/reject-later")
-async def mark_reject_later(user_id: str, payload: WaitlistMark, reviewer: User = Depends(require_reviewer)):
+async def mark_reject_later(user_id: str, payload: WaitlistMark, reviewer: User = Depends(require_live_reviewer)):
     """A reminder to reject this candidate later, without rejecting them now.
     Internal only, like the waitlist marker: nobody is emailed and the status
     doesn't change. For any undecided application (submitted or shortlisted)."""
@@ -3612,7 +3637,7 @@ def _more_availability_email(application: dict, note: Optional[str], rebooking: 
 
 @router.post("/admin/{user_id}/request-availability")
 async def request_more_availability(user_id: str, payload: AvailabilityRequest,
-                                    reviewer: User = Depends(require_reviewer)):
+                                    reviewer: User = Depends(require_live_reviewer)):
     """Email a shortlisted candidate asking for more interview availability.
     Open to any reviewer. For someone whose interview is already booked (a
     no-show, a clash), it also reopens their availability grid until an

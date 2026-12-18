@@ -100,6 +100,7 @@
     .bc-jd-member-name { font-weight: 600; overflow-wrap: anywhere; }
     .bc-jd-notes { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 6px; }
     .bc-jd-notes li { padding: 8px 10px; border-left: 3px solid var(--border); background: color-mix(in srgb, var(--muted) 7%, transparent); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; }
+    .bc-past { margin: -6px 0 14px; font-size: 13.5px; }
     .bc-jd-converted { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 600; white-space: nowrap; color: var(--green); border: 1px solid color-mix(in srgb, var(--green) 45%, transparent); background: color-mix(in srgb, var(--green) 12%, transparent); }
     .bc-jd-star { color: var(--accent, #c9a227); }
     .bc-jd-att { font-weight: 400; color: var(--muted); white-space: nowrap; }
@@ -278,6 +279,7 @@
     <div id="denied" class="card bc-denied hidden"></div>
 
     <div id="next"></div>
+    <p id="pastBootcamps" class="bc-past hidden"></p>
 
     <div class="bc-tabs bc-main-tabs hidden" id="mainTabs" role="tablist" aria-label="Bootcamp page">
       <button type="button" class="bc-tab is-on" data-view="posts" role="tab" aria-selected="true">Posts</button>
@@ -329,7 +331,7 @@
   </div>
 
   <script src="/static/availability.js?v=3"></script>
-  <script src="/static/bootcamp.js?v=22"></script>
+  <script src="/static/bootcamp.js?v=23"></script>
 </body>
 
 </html>

@@ -1368,7 +1368,13 @@
     if (data.can_edit) $("#lede").textContent = "Post lectures and announcements for the Bootcamp. Members see them here and can download the materials.";
     drawNext();
     drawFeed();
-    $("#judgingTab").classList.toggle("hidden", !data.can_edit);
+    $("#judgingTab").classList.toggle("hidden", !data.can_judge);
+    const past = $("#pastBootcamps");
+    if (past) {
+      past.classList.toggle("hidden", !(data.past || []).length);
+      past.innerHTML = (data.past || []).length ? `<span class="msp-muted">Past Bootcamps (admins only):</span> ${
+        data.past.map((a) => `<a href="${esc(a.url)}">${esc(a.title)}</a>`).join(" · ")}` : "";
+    }
     $("#mainTabs").classList.remove("hidden");
     const hash = location.hash.slice(1);
     if (hash in VIEWS && hash !== "posts" && (hash !== "judging" || data.can_edit)) showView(hash);

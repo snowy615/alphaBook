@@ -1221,10 +1221,21 @@ class TestJudging:
     def test_members_cannot_see_or_score(self, judges):
         import inspect
         for endpoint in (bc.judging, bc.score_project, bc.withdraw_score, bc.set_decision):
-            assert inspect.signature(endpoint).parameters["user"].default.dependency is bc.require_editor
+            assert inspect.signature(endpoint).parameters["user"].default.dependency is bc.require_judge
         with pytest.raises(HTTPException) as exc:
-            run(bc.require_editor(CAMPER))
+            run(bc.require_judge(CAMPER))
         assert exc.value.status_code == 403
+
+    def test_closed_judging_is_for_admins_only(self, judges, monkeypatch):
+        monkeypatch.setattr(bc, "JUDGING_OPEN", False)
+        with pytest.raises(HTTPException) as exc:
+            run(bc.require_judge(ANALYST))
+        assert exc.value.status_code == 403
+        assert run(bc.require_judge(ADMIN)) is ADMIN
+        assert run(bc.list_posts(ANALYST))["can_judge"] is False
+        monkeypatch.setattr(bc, "JUDGING_OPEN", True)
+        assert run(bc.require_judge(ANALYST)) is ANALYST
+        assert run(bc.list_posts(ANALYST))["can_judge"] is True
 
     def test_accept_and_reject_are_flags_that_can_change(self, judges):
         run(bc.set_decision("bc1", bc.DecisionIn(decision="accept"), ANALYST))
@@ -1304,7 +1315,7 @@ class TestJudging:
             run(bc.score_member("bc3", bc.OverallIn(overall=10), ANALYST))      # not in a group
         assert exc.value.status_code == 400
         import inspect
-        assert inspect.signature(bc.score_member).parameters["user"].default.dependency is bc.require_editor
+        assert inspect.signature(bc.score_member).parameters["user"].default.dependency is bc.require_judge
 
     def test_a_withdrawn_sheet_is_kept_aside_not_lost(self, judges):
         _score(ANALYST, judges, comment="strong Q&A")

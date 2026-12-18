@@ -215,6 +215,19 @@ async def require_editor(user: User = Depends(current_user_cached)) -> User:
     return user
 
 
+# Judging the mini-projects is open to every Analyst while a Bootcamp is being
+# judged. Bootcamp 2026's judging is over and archived (app/archive.py), so
+# it's closed: admins only, who see it under Past Bootcamps. Set True for the
+# next cohort's judging (after clearing the collections: see archive.py).
+JUDGING_OPEN = False
+
+
+async def require_judge(user: User = Depends(current_user_cached)) -> User:
+    if await access_of(user) != ACCESS_EDITOR or not (JUDGING_OPEN or user.is_admin):
+        raise HTTPException(403, "Judging is closed. Past Bootcamps' judging is in the admins' archive.")
+    return user
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _now() -> dt.datetime:
@@ -336,9 +349,13 @@ async def list_posts(user: User = Depends(require_reader)):
                                          _members() if editor else asyncio.sleep(0, {}))
     posts = [_view(d.id, d.to_dict() or {}, editor) for d in docs]
     posts.sort(key=lambda p: p["created_at"] or "", reverse=True)
-    out = {"can_edit": editor, "posts": posts, "sessions": bootcamp_schedule()}
+    out = {"can_edit": editor, "posts": posts, "sessions": bootcamp_schedule(),
+           "can_judge": editor and JUDGING_OPEN}
     if editor:
         out["member_count"] = len(members)
+    if user.is_admin:                      # archived Bootcamps (app/archive.py), admins only
+        from app import archive
+        out["past"] = await archive.listing()
     return out
 
 
@@ -1842,7 +1859,7 @@ def judging_table(projects: Dict[str, Dict[str, Any]], scores: List[Dict[str, An
 
 
 @router.get("/judging")
-async def judging(user: User = Depends(require_editor)):
+async def judging(user: User = Depends(require_judge)):
     """Everything an Analyst needs to judge: the rubric, the groups in
     presentation order with your own scores, and the ranking."""
     uid = str(user.id)
@@ -1899,7 +1916,7 @@ class ScoreIn(BaseModel):
 
 
 @router.put("/projects/{project_id}/score")
-async def score_project(project_id: str, req: ScoreIn, user: User = Depends(require_editor)):
+async def score_project(project_id: str, req: ScoreIn, user: User = Depends(require_judge)):
     """Save (or change) your scores for a group and its members."""
     _, project = await _load_project(project_id)
     members = list(project.get("members") or [])
@@ -1942,7 +1959,7 @@ async def score_project(project_id: str, req: ScoreIn, user: User = Depends(requ
 
 
 @router.delete("/projects/{project_id}/score")
-async def withdraw_score(project_id: str, user: User = Depends(require_editor)):
+async def withdraw_score(project_id: str, user: User = Depends(require_judge)):
     """Take your scores for a group back out of the averages. The sheet is
     kept in WITHDRAWN, so a slip can be undone by hand."""
     sid = _score_id(project_id, str(user.id))
@@ -1967,7 +1984,7 @@ class OverallIn(BaseModel):
 
 
 @router.put("/members/{member_uid}/score")
-async def score_member(member_uid: str, req: OverallIn, user: User = Depends(require_editor)):
+async def score_member(member_uid: str, req: OverallIn, user: User = Depends(require_judge)):
     """Give one person an overall score (or clear it), straight from the
     ranking. It goes on your sheet for their group, beside any rubric scores."""
     if req.overall is not None and not 0 <= req.overall <= OVERALL_MAX:
@@ -2004,7 +2021,7 @@ class DecisionIn(BaseModel):
 
 
 @router.put("/decisions/{member_uid}")
-async def set_decision(member_uid: str, req: DecisionIn, user: User = Depends(require_editor)):
+async def set_decision(member_uid: str, req: DecisionIn, user: User = Depends(require_judge)):
     """Flag a member accept or reject (or clear it). Only a flag for now."""
     if req.decision is not None and req.decision not in DECISION_VALUES:
         raise HTTPException(400, "Choose accept or reject")

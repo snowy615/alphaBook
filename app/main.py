@@ -1089,6 +1089,8 @@ app.include_router(events.router)
 
 from app import bootcamp
 app.include_router(bootcamp.router)
+from app import archive  # noqa: E402
+app.include_router(archive.router)
 
 from app import guides
 app.include_router(guides.router)
