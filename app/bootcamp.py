@@ -215,6 +215,13 @@ async def require_editor(user: User = Depends(current_user_cached)) -> User:
     return user
 
 
+async def require_notes_admin(user: User = Depends(current_user_cached)) -> User:
+    """The notes on each group are for admins only: to read, add or delete."""
+    if not user.is_admin:
+        raise HTTPException(403, "Only admins can see the notes on a group")
+    return user
+
+
 # Judging the mini-projects is open to every Analyst while a Bootcamp is being
 # judged. Bootcamp 2026's judging is over and archived (app/archive.py), so
 # it's locked: Analysts still see the Judging tab, but it only says it's
@@ -880,7 +887,7 @@ async def list_projects(user: User = Depends(require_reader)):
     undecided = sorted(({"uid": u, **who(u)} for u, m in roster.items()
                         if m["current"] and u not in placed), key=lambda m: m["name"].lower())
     editor = access == ACCESS_EDITOR
-    extras, reviewers = await asyncio.gather(checkin_extras(projects, uid, editor, roster),
+    extras, reviewers = await asyncio.gather(checkin_extras(projects, uid, editor, roster, bool(user.is_admin)),
                                              _list_reviewers() if editor else asyncio.sleep(0, []))
     for view in out:
         if view["id"] in extras:
@@ -1108,9 +1115,9 @@ async def make_lead(project_id: str, req: AssignIn, user: User = Depends(require
 # 30-minute check-in with one Analyst. That makes a Google Meet on the
 # Alpha Fund calendar with every member and the Analyst as guests, and one
 # email to the whole group with the Analyst copied in, invite attached.
-# Analysts keep notes on each group, shared between them and never shown to
-# the members: they're stored apart from the group, so no member's view of
-# it can ever carry them.
+# Analysts kept notes on each group. Only admins can see or change them now
+# (not the Analysts who wrote them, and never the members): they're stored
+# apart from the group, so no member's view of it can ever carry them.
 
 CHECKIN_FIRST_DAY = dt.date(2026, 11, 22)       # keep in step with GROUP_WINDOW in availability.js
 CHECKIN_LAST_DAY = dt.date(2026, 11, 28)
@@ -1162,10 +1169,11 @@ def _checkin_view(checkin: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 async def checkin_extras(projects: Dict[str, Dict[str, Any]], uid: str, editor: bool,
-                         roster: Dict[str, Dict[str, str]]) -> Dict[str, Dict[str, Any]]:
+                         roster: Dict[str, Dict[str, str]], admin: bool = False) -> Dict[str, Dict[str, Any]]:
     """Per group, what this viewer may see of week 7: the booked check-in
     and the group's availability for its members and for Analysts, the
-    viewer's own marks, and the Analysts' notes for Analysts alone."""
+    viewer's own marks, the emails sent for Analysts, and the notes on the
+    group for admins alone."""
     notes: Dict[str, List[Dict[str, Any]]] = {}
     sent: Dict[str, List[Dict[str, Any]]] = {}
     if editor and projects:
@@ -1184,8 +1192,9 @@ async def checkin_extras(projects: Dict[str, Dict[str, Any]], uid: str, editor: 
                                  "availability": _availability_view(p, roster)}
         if is_member:
             extra["mine"] = list((p.get("availability") or {}).get(uid) or [])
-        if editor:
+        if admin:
             extra["notes"] = [{**n, "at": _iso(n.get("at"))} for n in notes.get(pid, [])]
+        if editor:
             extra["messages"] = [{**m, "at": _iso(m.get("at"))} for m in sent.get(pid, [])][-MESSAGES_SHOWN:]
         out[pid] = extra
     return out
@@ -1367,8 +1376,8 @@ class NoteIn(BaseModel):
 
 
 @router.post("/projects/{project_id}/notes")
-async def add_note(project_id: str, req: NoteIn, user: User = Depends(require_editor)):
-    """A note on a group, for the Analysts only."""
+async def add_note(project_id: str, req: NoteIn, user: User = Depends(require_notes_admin)):
+    """A note on a group, for admins only."""
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(400, "Write the note")
@@ -1387,17 +1396,14 @@ async def add_note(project_id: str, req: NoteIn, user: User = Depends(require_ed
 
 
 @router.delete("/projects/{project_id}/notes/{note_id}")
-async def delete_note(project_id: str, note_id: str, user: User = Depends(require_editor)):
-    """Take back a note you wrote."""
+async def delete_note(project_id: str, note_id: str, user: User = Depends(require_notes_admin)):
+    """Take a note off a group."""
     ref = db_module.db.collection(NOTES).document(project_id)
     async with _projects_lock:
         doc = await ref.get()
         notes = list(((doc.to_dict() or {}).get("notes") or []) if doc.exists else [])
-        mine = next((n for n in notes if n.get("id") == note_id), None)
-        if mine is None:
+        if not any(n.get("id") == note_id for n in notes):
             raise HTTPException(404, "No such note")
-        if mine.get("by") != str(user.id) and not user.is_admin:
-            raise HTTPException(403, "Only the Analyst who wrote a note can delete it")
         await ref.set({"notes": [n for n in notes if n.get("id") != note_id]}, merge=True)
     return {"ok": True}
 

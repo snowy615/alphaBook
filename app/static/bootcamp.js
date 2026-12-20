@@ -655,7 +655,7 @@
   // Members mark when they're free (the interview grid, for 22–28 Nov);
   // everyone in the group sees how many of them are free in each slot. An
   // Analyst picks a slot and books a 30-minute check-in with one Analyst,
-  // which invites the whole group. Analysts' notes on a group stay theirs.
+  // which invites the whole group. Notes on a group are for admins only.
   const w7Mine = {};                 // project id -> Set of slot ms (the member's own, while editing)
   const w7Pick = {};                 // project id -> slot ms an Analyst has picked to book
   const mailDraft = {};              // project id -> {subject, body, off: Set of uids left off}, kept across redraws
@@ -734,7 +734,7 @@
     if (!p.week7) return "";
     const b = p.week7.booked, picked = w7Pick[p.id];
     const me = (pj.analysts || []).some((a) => a.id === pj.me) ? pj.me : "";
-    const notes = p.week7.notes || [];
+    const notes = p.week7.notes;                 // only sent to admins
     return `<div class="bc-w7"><div class="bc-pj-sub">Week 7 check-in · 22–28 November</div>
       ${b ? w7Booked(b) : ""}
       <div class="bc-w7-key">${w7Status(p)}. Numbers are how many are free; outlined: the whole group. Click a slot to pick it.</div>
@@ -746,13 +746,13 @@
         <button class="btn primary" data-pj="w7-book" data-id="${esc(p.id)}" ${picked && p.members.length ? "" : "disabled"}>${b ? "Move check-in" : "Book check-in"}</button>
         ${b ? `<button class="btn ghost" data-pj="w7-cancel" data-id="${esc(p.id)}">Cancel check-in</button>` : ""}
       </div>
-      <div class="bc-notes"><div class="bc-pj-sub">Analyst notes · only Analysts see these</div>
+      ${notes ? `<div class="bc-notes"><div class="bc-pj-sub">Analyst notes · only admins see these</div>
         ${notes.map((n) => `<div class="bc-note">${linkify(n.text)}<span class="bc-meta">${esc(n.by_name)} · ${esc(when(n.at))}
           ${n.by === pj.me ? ` · <a href="#" data-pj="note-del" data-id="${esc(p.id)}" data-note="${esc(n.id)}">delete</a>` : ""}</span></div>`).join("")
           || '<p class="bc-empty" style="margin:4px 0;">No notes yet.</p>'}
         <div class="bc-w7-book"><input class="msp-input" id="w7Note-${esc(p.id)}" maxlength="2000" placeholder="Add a note on this group" aria-label="Add a note">
           <button class="btn ghost" data-pj="note-add" data-id="${esc(p.id)}">Add note</button></div>
-      </div></div>`;
+      </div>` : ""}</div>`;
   }
 
   // Analysts: every booked check-in in one place, soonest first.

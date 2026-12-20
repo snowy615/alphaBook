@@ -928,19 +928,23 @@ class TestWeek7:
             run(bc.book_checkin(week7["gid"], bc.CheckinIn(when=SUN_9, analyst_id="bc1"), ANALYST))
         assert "Analyst" in exc.value.detail
 
-    def test_notes_are_shared_between_analysts_and_hidden_from_members(self, week7, campers):
+    def test_notes_on_a_group_are_for_admins_only(self, week7):
+        import inspect
         gid = week7["gid"]
-        run(bc.add_note(gid, bc.NoteIn(text="Strong on data, weak on the write-up"), ANALYST))
-        campers.collections["users"]["an2"] = {"username": "hao", "full_name": "Hao", "membership": mb.M_QUANT_ANALYST,
-                                               "email": "hao@ox.ac.uk"}
-        hao = User(id="an2", username="hao")
-        notes = _w7(hao, gid)["notes"]
-        assert [n["text"] for n in notes] == ["Strong on data, weak on the write-up"] and notes[0]["by_name"] == "Warren Jin"
-        assert "notes" not in _w7(CAMPER, gid)
-        with pytest.raises(HTTPException):
-            run(bc.delete_note(gid, notes[0]["id"], hao))                  # only its author
-        run(bc.delete_note(gid, notes[0]["id"], ANALYST))
-        assert _w7(hao, gid)["notes"] == []
+        run(bc.add_note(gid, bc.NoteIn(text="Strong on data, weak on the write-up"), ADMIN))
+        notes = _w7(ADMIN, gid)["notes"]
+        assert [n["text"] for n in notes] == ["Strong on data, weak on the write-up"]
+        for who in (ANALYST, CAMPER):                                        # not sent to anyone else at all
+            assert "notes" not in _w7(who, gid)
+            assert "weak on the write-up" not in repr(_projects(who))
+            with pytest.raises(HTTPException) as exc:
+                run(bc.require_notes_admin(who))
+            assert exc.value.status_code == 403
+        assert run(bc.require_notes_admin(ADMIN)) is ADMIN
+        for endpoint in (bc.add_note, bc.delete_note):
+            assert inspect.signature(endpoint).parameters["user"].default.dependency is bc.require_notes_admin
+        run(bc.delete_note(gid, notes[0]["id"], ADMIN))
+        assert _w7(ADMIN, gid)["notes"] == []
 
     def test_emailing_the_group_is_one_email_with_the_sender_copied(self, week7, campers):
         gid = week7["gid"]
@@ -960,11 +964,11 @@ class TestWeek7:
 
     def test_emailing_only_the_members_ticked(self, week7):
         gid = week7["gid"]
-        run(bc.add_note(gid, bc.NoteIn(text="keep me"), ANALYST))
+        run(bc.add_note(gid, bc.NoteIn(text="keep me"), ADMIN))
         run(bc.message_group(gid, bc.GroupMessageIn(subject="Just you", body="Hi", members=["bc2", "outsider"]), ANALYST))
         mail = week7["sent"][-1]
         assert "ben@ox.ac.uk" in mail["to"] and "amy" not in mail["to"] and mail["subject"] == "Just you"
-        assert [n["text"] for n in _w7(ANALYST, gid)["notes"]] == ["keep me"]   # the log doesn't wipe the notes
+        assert [n["text"] for n in _w7(ADMIN, gid)["notes"]] == ["keep me"]   # the log doesn't wipe the notes
         for bad in (bc.GroupMessageIn(body="  "), bc.GroupMessageIn(body="Hi", members=["outsider"])):
             with pytest.raises(HTTPException):
                 run(bc.message_group(gid, bad, ANALYST))
