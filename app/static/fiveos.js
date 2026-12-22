@@ -3,6 +3,9 @@
 
   const GAME_ID = window.GAME_ID;
   const $ = (sel, root = document) => root.querySelector(sel);
+  // Player and team names are typed by players: escaped before they go into the page.
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const $$ = (sel, root = document) => root.querySelectorAll(sel);
 
   const SUIT_SYMBOLS = { hearts: "♥", diamonds: "♦", clubs: "♣", spades: "♠" };
@@ -102,7 +105,7 @@
         <button onclick="assignTeam('${p.user_id}','B')" class="btn small ${p.team === 'B' ? 'active' : 'ghost'}">B</button>
       ` : '';
       return `<div class="lobby-player">
-        <span class="lobby-name">${p.username}</span>
+        <span class="lobby-name">${esc(p.username)}</span>
         ${teamBadge}
         ${adminControls}
       </div>`;
@@ -256,7 +259,7 @@
     const leaderboardHTML = sortedPlayers.map((p, i) => `
       <div class="lb-row ${i === 0 ? 'lb-first' : ''}">
         <span class="lb-rank">#${i + 1}</span>
-        <span class="lb-name">${p.username}</span>
+        <span class="lb-name">${esc(p.username)}</span>
         <span class="team-badge team-${(p.team || '').toLowerCase()}">${p.team || '—'}</span>
         <span class="lb-pnl ${p.pnl >= 0 ? 'positive' : 'negative'}">${p.pnl >= 0 ? '+' : ''}${p.pnl.toFixed(2)}</span>
       </div>

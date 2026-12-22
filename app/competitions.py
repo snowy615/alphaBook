@@ -220,12 +220,17 @@ def _iso(value: Any) -> Optional[str]:
     return when.isoformat() if when else None
 
 
-def _view(doc_id: str, data: Dict[str, Any], *, joined: bool = False) -> Dict[str, Any]:
+def _view(doc_id: str, data: Dict[str, Any], *, joined: bool = False,
+          viewer: Optional[User] = None) -> Dict[str, Any]:
+    """One competition. The join code is the only thing that lets someone in,
+    so it goes only to its host, admins and people already entered (and to
+    the host's own create/start/stop replies, which pass no ``viewer``)."""
     modes = data.get("modes") or []
+    show_code = viewer is None or joined or viewer.is_admin or data.get("created_by") == str(viewer.id)
     return {
         "id": doc_id,
         "name": data.get("name", ""),
-        "code": data.get("code", ""),
+        "code": data.get("code", "") if show_code else "",
         "status": data.get("status", STATUS_DRAFT),
         "modes": modes,
         "mode_labels": [scores.mode_meta(m)["label"] for m in modes],
@@ -428,7 +433,7 @@ async def list_competitions(user: User = Depends(current_user)):
         # A scheduled event opens itself the first time anyone looks at the list.
         if sync_schedule(data):
             await d.reference.set(data)
-        rows.append(_view(d.id, data, joined=uid in (data.get("entrants") or [])))
+        rows.append(_view(d.id, data, joined=uid in (data.get("entrants") or []), viewer=user))
     rows.sort(key=lambda r: (r["status"] != STATUS_RUNNING,
                              r.get("created_at") or dt.datetime.min.replace(tzinfo=dt.timezone.utc)),
               reverse=False)
@@ -488,7 +493,7 @@ async def competition_leaderboard(comp_id: str, user: User = Depends(current_use
         return out
 
     return {
-        "competition": _view(comp_id, data, joined=my_id in (data.get("entrants") or [])),
+        "competition": _view(comp_id, data, joined=my_id in (data.get("entrants") or []), viewer=user),
         "modes": [{"key": k, **v} for k, v in scores.MODES.items()],
         "overall": strip(board["players"]),
         "mode_boards": {k: strip(v) for k, v in board["mode_boards"].items()},

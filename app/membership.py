@@ -25,6 +25,8 @@ the next time they save their profile.
 """
 from __future__ import annotations
 
+import hmac
+
 from typing import Any, Dict, List, Optional
 
 # ── Roles ─────────────────────────────────────────────────────────────────────
@@ -231,8 +233,10 @@ def validate_membership_change(
         return f"Unknown membership. Choose from: {', '.join(MEMBERSHIPS)}"
     # An unconfigured (empty) password must never match — otherwise sending
     # an empty password would unlock the tier.
-    if membership in ANALYST_MEMBERSHIPS and (not analyst_password or password != analyst_password):
+    def matches(expected: str) -> bool:
+        return bool(expected) and hmac.compare_digest((password or "").strip().encode(), expected.encode())
+    if membership in ANALYST_MEMBERSHIPS and not matches(analyst_password):
         return "Incorrect password for analyst membership"
-    if membership in BOOTCAMP_MEMBERSHIPS and (not bootcamp_password or password != bootcamp_password):
+    if membership in BOOTCAMP_MEMBERSHIPS and not matches(bootcamp_password):
         return "Incorrect password for bootcamp membership"
     return None

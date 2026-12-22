@@ -438,7 +438,8 @@
       return [m.name, m.email, ...att.sessions.map((x) => MARK_LABEL[m.marks[x.date]] || ""), sum.attended, sum.counted,
               sum.percent == null ? "" : sum.percent];
     });
-    const cell = (v) => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+    const cell = (v) => { let s = String(v); if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;   // never a formula
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
     const blob = new Blob([[head, ...lines].map((r) => r.map(cell).join(",")).join("\n")], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob); a.download = "bootcamp_attendance.csv"; a.click();
@@ -1213,7 +1214,9 @@
   }
 
   function judgingCsv() {
-    const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+    // A cell starting = + - @ would run as a formula in Excel: a ' in front keeps it text.
+    const q = (v) => { let s = String(v == null ? "" : v); if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return `"${s.replace(/"/g, '""')}"`; };
     const lines = [["Rank", "Name", "Email", "Attendance %", "Extra credit", "Group", "Team", "Bonus", "Pitch", "Final", "Flag", "Converted"].join(",")];
     jd.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.attendance, r.extra ? "yes" : "", r.project, r.team, r.bonus, r.score, r.final, r.decision, r.converted ? "yes" : ""].map(q).join(",")));
     const a = document.createElement("a");

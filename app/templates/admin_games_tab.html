@@ -26,8 +26,8 @@
         <td>${{ "%.2f" | format(game.expected_value) }}</td>
         <td>{{ game.created_at.strftime('%Y-%m-%d') }}</td>
         <td>
-          <button class="action-btn btn-blacklist" onclick="editGame({{ game.id }}, '{{ game.symbol }}', '{{ game.name }}', '{{ game.instructions }}', {{ game.expected_value }})">Edit</button>
-          <button class="action-btn btn-delete" onclick="deleteGame({{ game.id }}, '{{ game.symbol }}')">Delete</button>
+          <button class="action-btn btn-blacklist" onclick="editGame({{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }}, {{ (game.name)|tojson|forceescape }}, {{ (game.instructions)|tojson|forceescape }}, {{ (game.expected_value)|tojson|forceescape }})">Edit</button>
+          <button class="action-btn btn-delete" onclick="deleteGame({{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }})">Delete</button>
         </td>
       </tr>
       {% else %}

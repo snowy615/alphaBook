@@ -3,6 +3,9 @@
 
     const $ = (sel, root = document) => root.querySelector(sel);
     const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  // Player and team names are typed by players: escaped before they go into the page.
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
     const GAME_ID = window.GAME_ID;
     const POLL_MS = 1500;
 
@@ -108,8 +111,8 @@
           <h3>Players (${players.length})</h3>
           ${players.map(p => `
             <div class="mm-player-item">
-              <span class="mm-player-avatar">${p.username.charAt(0).toUpperCase()}</span>
-              <span class="mm-player-name">${p.username}</span>
+              <span class="mm-player-avatar">${esc(p.username.charAt(0).toUpperCase())}</span>
+              <span class="mm-player-name">${esc(p.username)}</span>
             </div>
           `).join("")}
           ${players.length === 0 ? `<p class="mm-waiting">Waiting for players to join...</p>` : ""}
@@ -443,7 +446,7 @@
             ${scoreboard.map((p, i) => `
               <div class="mm-score-row ${i === 0 ? 'mm-winner' : ''}">
                 <span class="mm-rank">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : (i + 1)}</span>
-                <span class="mm-sb-name">${p.username}</span>
+                <span class="mm-sb-name">${esc(p.username)}</span>
                 <span class="mm-sb-score">${p.score} / ${p.total}</span>
                 <span class="mm-sb-pct">${Math.round(p.score / p.total * 100)}%</span>
               </div>

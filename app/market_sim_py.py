@@ -37,7 +37,7 @@ from app import scores
 from app import world as world_mod
 from app.algo_engine import OrderRejected
 from app.algo_ratelimit import RateLimiter
-from app.auth import create_token, current_user
+from app.auth import create_bot_token, current_bot_user, current_user
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -244,7 +244,7 @@ async def download_run_client(run_id: str, request: Request, user: User = Depend
     source = _client_source()
     source = source.replace('"https://alphabook.uk")', f'"{_request_origin(request)}")', 1)
     source = source.replace('"PASTE_YOUR_RUN_ID_HERE"', f'"{run_id}"')
-    source = source.replace('"PASTE_YOUR_TOKEN_HERE"', f'"{create_token(str(user.id))}"')
+    source = source.replace('"PASTE_YOUR_TOKEN_HERE"', f'"{create_bot_token(str(user.id))}"')
     return _as_download(source)
 
 
@@ -377,7 +377,7 @@ async def issue_token(run_id: str, user: User = Depends(current_user)):
     """
     _require_run(run_id)
     return {
-        "token": create_token(str(user.id)),
+        "token": create_bot_token(str(user.id)),
         "run_id": run_id,
         "username": user.username,
         "order_rate": engine.ORDER_RATE_PER_SEC,
@@ -387,7 +387,7 @@ async def issue_token(run_id: str, user: User = Depends(current_user)):
 
 
 @router.get("/run/{run_id}/market")
-async def market(run_id: str, user: User = Depends(current_user)):
+async def market(run_id: str, user: User = Depends(current_bot_user)):
     """The market snapshot a bot polls each loop. Advances the heartbeat.
 
     Reads aren't rate-limited (they're cheap), but they do drive the clock, so
@@ -413,7 +413,7 @@ async def market(run_id: str, user: User = Depends(current_user)):
 
 
 @router.post("/run/{run_id}/orders")
-async def submit_orders(run_id: str, req: OrdersRequest, user: User = Depends(current_user)):
+async def submit_orders(run_id: str, req: OrdersRequest, user: User = Depends(current_bot_user)):
     """Submit a batch of orders. Each costs one token; the batch is matched on
     arrival. Orders beyond the current token allowance come back marked
     ``rate_limited`` rather than applied."""
@@ -439,7 +439,7 @@ async def submit_orders(run_id: str, req: OrdersRequest, user: User = Depends(cu
 
 
 @router.post("/run/{run_id}/cancel")
-async def cancel_orders(run_id: str, req: CancelRequest, user: User = Depends(current_user)):
+async def cancel_orders(run_id: str, req: CancelRequest, user: User = Depends(current_bot_user)):
     """Cancel resting orders (one item, or all). Costs one token."""
     run = _require_run(run_id)
     _require_member(run, user)
@@ -515,7 +515,7 @@ async def world_catalogue():
 
 
 @router.get("/run/{run_id}/world")
-async def world_state(run_id: str, user: User = Depends(current_user)):
+async def world_state(run_id: str, user: User = Depends(current_bot_user)):
     """The whole board plus your own empire. Polled by the dashboard and bots."""
     run = _require_run(run_id)
     await _advance_and_maybe_persist(run)
@@ -535,7 +535,7 @@ async def world_state(run_id: str, user: User = Depends(current_user)):
 
 @router.post("/run/{run_id}/world/actions")
 async def world_actions(run_id: str, req: WorldActionsRequest,
-                        user: User = Depends(current_user)):
+                        user: User = Depends(current_bot_user)):
     """Apply a batch of world actions in order.
 
     Each action is reported on individually rather than the batch failing as a

@@ -26,7 +26,7 @@ from app.db import init_firestore
 from app import db as db_module
 from google.cloud import firestore as firestore_module
 from google.cloud.firestore import FieldFilter
-from app.auth import router as auth_router, current_user
+from app.auth import router as auth_router, current_bot_user, current_user
 from app.models import User, Order as DBOrder, Trade as DBTrade # explicit import
 from app.me import router as me_router
 from app.state import books, locks
@@ -158,7 +158,8 @@ async def lifespan(application: FastAPI):
     log.info("Firestore connection closed")
 
 
-app = FastAPI(title="AlphaBook", lifespan=lifespan)
+# No public API docs: /docs, /redoc and /openapi.json would map every endpoint.
+app = FastAPI(title="AlphaBook", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 BASE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -189,6 +190,39 @@ class _StaticCacheControl:
 
 
 app.add_middleware(_StaticCacheControl)
+
+
+class _SecurityHeaders:
+    """Headers every response carries unless it already set its own: no
+    framing by other sites (our own pages may frame our CVs), no MIME
+    sniffing, no plugins, no <base> hijack, and only the origin in the
+    Referer sent to other sites. Plain ASGI, so it costs polls nothing."""
+
+    HEADERS = [
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"SAMEORIGIN"),
+        (b"content-security-policy", b"frame-ancestors 'self'; object-src 'none'; base-uri 'self'"),
+        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    ]
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                have = {k.lower() for k, _ in headers}
+                headers += [(k, v) for k, v in self.HEADERS if k not in have]
+                message = {**message, "headers": headers}
+            await send(message)
+        await self.inner(scope, receive, send_wrapper)
+
+
+app.add_middleware(_SecurityHeaders)
 # Outermost, so an overloaded server turns polls away before doing any work.
 from app.overload import OverloadMiddleware, router as overload_router  # noqa: E402
 app.add_middleware(OverloadMiddleware)
@@ -408,6 +442,7 @@ async def _optional_user(request: Request):
 @app.get("/api/leaderboard")
 async def api_leaderboard(request: Request, limit: int = 100):
     """Overall standings plus a board per mode."""
+    limit = max(1, min(int(limit), 500))   # never the whole player list in one go
     from app import scores
 
     await scores.sync_market_sim()
@@ -550,8 +585,8 @@ async def home(request: Request):
             "request": request,
             "app_name": "AlphaBook",
             "symbols": symbols,
-            "symbols_json": json.dumps(symbols),
-            "game_groups_json": json.dumps(game_groups),
+            "symbols_json": json.dumps(symbols).replace("<", "\\u003c"),
+            "game_groups_json": json.dumps(game_groups).replace("<", "\\u003c"),
             "depth": TOP_DEPTH,
         },
     )
@@ -594,8 +629,8 @@ async def market_page(request: Request):
             "request": request,
             "app_name": "AlphaBook",
             "symbols": symbols,
-            "symbols_json": json.dumps(symbols),
-            "market_games_json": json.dumps(market_games),
+            "symbols_json": json.dumps(symbols).replace("<", "\\u003c"),
+            "market_games_json": json.dumps(market_games).replace("<", "\\u003c"),
             "depth": TOP_DEPTH,
         },
     )
@@ -687,12 +722,23 @@ def market_quotes():
     return {"market_open": market_data.us_market_open(), "quotes": quotes}
 
 
+# Looking at a book creates it, so anyone could otherwise fill memory with
+# books for made-up symbols: a new one is only made up to this many.
+MAX_BOOKS = 500
+
+
+def _known_book(sym: str) -> bool:
+    return sym in books or (len(sym) <= 32 and len(books) < MAX_BOOKS)
+
+
 @app.get("/book/{symbol}")
 async def get_book(symbol: str):
     # Advance the price engine and market maker opportunistically: on Cloud
     # Run, background loops are CPU-throttled between requests, so the
     # frontend's book polling is what actually drives the simulation.
     sym = symbol.upper()
+    if not _known_book(sym):
+        raise HTTPException(404, "No such market")
     market_data_refresh(sym)
     await market_maker.request_tick(sym)
     return books[sym].snapshot(depth=TOP_DEPTH)
@@ -775,7 +821,7 @@ async def me_orders(user: User = Depends(current_user)):
 @app.delete("/orders/{order_id}", include_in_schema=False)
 async def cancel_order(
         order_id: str,
-        user: User = Depends(current_user)
+        user: User = Depends(current_bot_user)
 ):
     """
     Cancel one of the user's orders from both memory and database.
@@ -825,7 +871,7 @@ async def cancel_order(
 @app.post("/orders", response_model=Ack)
 async def submit_order(
         order_in: OrderIn,
-        user: User = Depends(current_user)
+        user: User = Depends(current_bot_user)
 ):
     log.debug("submit_order start. Sym=%s Side=%s Ux=%s", order_in.symbol, order_in.side, user.username)
     symbol = order_in.symbol.upper()
@@ -997,6 +1043,9 @@ async def submit_order(
 # ---- WebSocket ----
 @app.websocket("/ws/book/{symbol}")
 async def ws_book(ws: WebSocket, symbol: str):
+    if not _known_book(symbol):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     subscribers[symbol].add(ws)
     await ws.send_json({
@@ -1031,9 +1080,6 @@ app.include_router(auth_router)
 app.include_router(me_router)
 app.include_router(admin.router)
 app.include_router(overload_router)
-
-from app import files
-app.include_router(files.router)
 
 from app import fiveos
 app.include_router(fiveos.router)

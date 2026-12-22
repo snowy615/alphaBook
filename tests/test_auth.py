@@ -11,6 +11,9 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
+
 from app import auth
 from app import db as db_module
 from app import mailer
@@ -96,7 +99,7 @@ class TestVerificationEmailOnSignup:
     def _patch(self, monkeypatch, decoded, *, send_ok=True):
         fake_db = _FakeDB()
         monkeypatch.setattr(db_module, "db", fake_db)
-        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token: decoded)
+        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token, **kw: decoded)
 
         sent = []
 
@@ -171,7 +174,7 @@ class TestUnverifiedEmailGate:
     def _patch(self, monkeypatch, decoded):
         fake_db = _FakeDB()
         monkeypatch.setattr(db_module, "db", fake_db)
-        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token: decoded)
+        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token, **kw: decoded)
 
         async def fake_send(to, subject, title, body_html, cta_label=None, cta_url=None, ics=None):
             return True
@@ -228,42 +231,47 @@ class TestUnverifiedEmailGate:
 
 
 class TestResolveUsername:
-    """The bug this covers: logging in by username only ever hit the
-    admin-only /auth/direct path, so it failed for every real account —
-    Firebase itself only knows how to sign in by email."""
+    """Logging in by username: Firebase only signs in by email, so the login
+    page swaps the username for its email, but only once the password for
+    that username checks out (usernames are public; emails aren't)."""
 
-    def test_a_known_username_resolves_to_its_email(self, monkeypatch):
-        fake_db = _FakeDB()
-        fake_db.collections["users"] = {
-            "fb_uid_1": {"username": "jo", "email": "jo@example.com"},
-        }
-        monkeypatch.setattr(db_module, "db", fake_db)
+    @pytest.fixture
+    def db(self, monkeypatch):
+        from tests.fakefs import FakeFirestore
+        db = FakeFirestore()
+        db.put("users/fb_uid_1", {"username": "jo", "email": "jo@example.com"})
+        db.put("users/admin_user_id", {"username": "admin"})
+        monkeypatch.setattr(db_module, "db", db)
+        checked = []
 
-        result = asyncio.run(auth.resolve_username(username="jo"))
+        async def fake_check(email, password):
+            checked.append(email)
+            return password == "right"
+        monkeypatch.setattr(auth, "_firebase_password_ok", fake_check)
+        return checked
 
-        assert result.status_code == 200
-        import json
-        assert json.loads(result.body)["email"] == "jo@example.com"
+    def _ask(self, username, password):
+        return asyncio.run(auth.resolve_username(_FakeRequest(), username=username, password=password))
 
-    def test_an_unknown_username_is_reported_generically(self, monkeypatch):
-        fake_db = _FakeDB()
-        fake_db.collections["users"] = {}
-        monkeypatch.setattr(db_module, "db", fake_db)
+    def test_the_right_password_gets_the_email(self, db):
+        result = self._ask("jo", "right")
+        assert result.status_code == 200 and json.loads(result.body)["email"] == "jo@example.com"
 
-        result = asyncio.run(auth.resolve_username(username="ghost"))
+    def test_no_password_or_a_wrong_one_gets_nothing(self, db):
+        for pw in ("", "wrong"):
+            result = self._ask("jo", pw)
+            assert result.status_code == 404 and b"jo@example.com" not in result.body
 
-        assert result.status_code == 404
+    def test_unknown_and_emailless_usernames_look_the_same(self, db):
+        assert self._ask("ghost", "right").status_code == 404
+        assert self._ask("admin", "right").status_code == 404
 
-    def test_a_username_with_no_email_on_file_is_reported_the_same_way(self, monkeypatch):
-        # The local admin account, and any other emailless account, must not
-        # be distinguishable from an unknown username by the response.
-        fake_db = _FakeDB()
-        fake_db.collections["users"] = {"admin_user_id": {"username": "admin"}}
-        monkeypatch.setattr(db_module, "db", fake_db)
-
-        result = asyncio.run(auth.resolve_username(username="admin"))
-
-        assert result.status_code == 404
+    def test_guessing_is_throttled(self, db):
+        for _ in range(10):
+            self._ask("jo", "wrong")
+        with pytest.raises(HTTPException) as exc:
+            self._ask("jo", "right")
+        assert exc.value.status_code == 429
 
 
 class TestResendVerification:
@@ -273,7 +281,7 @@ class TestResendVerification:
             "username": username_on_file, "firebase_uid": decoded["uid"], "email": decoded.get("email"),
         }
         monkeypatch.setattr(db_module, "db", fake_db)
-        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token: decoded)
+        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token, **kw: decoded)
 
         sent = []
 
@@ -317,6 +325,11 @@ class TestResendVerification:
 
 
 class TestDirectAdminLoginFailsClosed:
+    @pytest.fixture(autouse=True)
+    def _db(self, monkeypatch):
+        from tests.fakefs import FakeFirestore
+        monkeypatch.setattr(db_module, "db", FakeFirestore())
+
     def test_no_admin_password_configured_means_no_admin_login(self, monkeypatch):
         monkeypatch.setattr(auth, "ADMIN_PASSWORD", "")
         for pw in ("", "Alphabook"):
@@ -327,6 +340,39 @@ class TestDirectAdminLoginFailsClosed:
         monkeypatch.setattr(auth, "ADMIN_PASSWORD", "the-real-one")
         result = asyncio.run(auth.direct_login(_FakeRequest(), username="admin", password="Alphabook"))
         assert result.status_code == 401
+
+    def test_guessing_is_throttled_even_with_the_right_password(self, monkeypatch):
+        monkeypatch.setattr(auth, "ADMIN_PASSWORD", "abcd")
+        for _ in range(5):
+            assert asyncio.run(auth.direct_login(_FakeRequest(), username="admin", password="nope")).status_code == 401
+        locked = asyncio.run(auth.direct_login(_FakeRequest(), username="admin", password="abcd"))
+        assert locked.status_code == 429                       # brute force can't get through the lock
+
+
+class TestSharedPasswordThrottle:
+    @pytest.fixture(autouse=True)
+    def _db(self, monkeypatch):
+        from tests.fakefs import FakeFirestore
+        monkeypatch.setattr(db_module, "db", FakeFirestore())
+
+    def test_right_password_passes_and_unset_never_matches(self):
+        assert asyncio.run(auth.check_password("t", "u1", " pw ", "pw")) is True
+        assert asyncio.run(auth.check_password("t", "u1", "", "")) is False
+
+    def test_per_person_and_overall_limits(self):
+        for _ in range(5):
+            assert asyncio.run(auth.check_password("t", "u1", "x", "pw")) is False
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(auth.check_password("t", "u1", "pw", "pw"))
+        assert exc.value.status_code == 429
+        assert asyncio.run(auth.check_password("t", "u2", "pw", "pw")) is True    # someone else isn't blocked
+        for i in range(30):                                                       # many accounts, one guess each
+            try:
+                asyncio.run(auth.check_password("t", f"bot{i}", "x", "pw"))
+            except HTTPException:
+                break
+        with pytest.raises(HTTPException):
+            asyncio.run(auth.check_password("t", "fresh", "pw", "pw"))           # overall cap holds
 
 
 # ── Emailed sign-in links ────────────────────────────────────────────────────
@@ -578,7 +624,7 @@ class TestNoSecondAccountForAnAppliedEmail:
         monkeypatch.setattr(auth.fb_auth, "get_user", lambda uid: _FbUser(uid))
         monkeypatch.setattr(auth.fb_auth, "delete_user", lambda uid: deleted.append(uid))
         monkeypatch.setattr(auth.fb_auth, "verify_id_token",
-                            lambda token: {"uid": "newpw", "email": "grace.xu@cs.ox.ac.uk", "email_verified": False})
+                            lambda token, **kw: {"uid": "newpw", "email": "grace.xu@cs.ox.ac.uk", "email_verified": False})
         return fake_db, deleted
 
     def test_the_sign_up_is_refused_and_points_to_the_existing_account(self, monkeypatch):
@@ -670,7 +716,7 @@ class TestMergedAccounts:
     def test_signing_in_with_the_extra_login_gives_the_main_accounts_session(self, monkeypatch):
         self._setup(monkeypatch)
         monkeypatch.setattr(auth.fb_auth, "verify_id_token",
-                            lambda t: {"uid": "extra", "email": "x.mfe26@said.oxford.edu", "email_verified": True})
+                            lambda t, **kw: {"uid": "extra", "email": "x.mfe26@said.oxford.edu", "email_verified": True})
         res = asyncio.run(auth.auth_firebase(_FakeRequest(), id_token="t", username=None))
         session = _re.search(r"__session=([^;]+)", res.headers["set-cookie"]).group(1)
         assert auth.jwt.decode(session, auth.SECRET_KEY, algorithms=[auth.ALGORITHM])["sub"] == "main"
@@ -731,7 +777,7 @@ class TestVerificationResendCooldown:
         fake_db.collections["users"] = {"fb_uid_30": user}
         monkeypatch.setattr(db_module, "db", fake_db)
         monkeypatch.setattr(auth.fb_auth, "verify_id_token",
-                            lambda token: _decoded(uid="fb_uid_30", email="jo@example.com", email_verified=False))
+                            lambda token, **kw: _decoded(uid="fb_uid_30", email="jo@example.com", email_verified=False))
         sent = []
 
         async def fake_send(to, subject, title, body_html, cta_label=None, cta_url=None, ics=None):
@@ -776,3 +822,42 @@ class TestVerificationResendCooldown:
         for page in ("login.html", "signup.html"):
             html = Path(auth.__file__).parent.joinpath("templates", page).read_text()
             assert "verify_email.js?v=3" in html and "resendWait: data.resend_wait ?? 60" in html
+
+
+class TestBotTokens:
+    """A token pasted into a trading bot only works where a bot needs it."""
+
+    @pytest.fixture(autouse=True)
+    def _db(self, monkeypatch):
+        from tests.fakefs import FakeFirestore
+        db = FakeFirestore()
+        db.put("users/u1", {"username": "jo", "email": "jo@example.com", "is_admin": True})
+        monkeypatch.setattr(db_module, "db", db)
+
+    def test_a_bot_token_is_not_a_sign_in(self):
+        bot = auth.create_bot_token("u1")
+        assert asyncio.run(auth.get_user_from_token(bot)) is None                     # not a session
+        assert asyncio.run(auth.get_user_from_token(bot, (auth.BOT_SCOPE,))).id == "u1"
+        session = auth.create_token("u1")
+        assert asyncio.run(auth.get_user_from_token(session, (auth.BOT_SCOPE,))).id == "u1"
+
+    def test_bot_endpoints_take_it_and_everything_else_refuses_it(self):
+        import inspect
+        from app import main as app_main, market_sim_py as msp
+        for fn in (msp.market, msp.submit_orders, msp.cancel_orders, msp.world_state, msp.world_actions,
+                   app_main.submit_order, app_main.cancel_order):
+            assert inspect.signature(fn).parameters["user"].default.dependency is auth.current_bot_user
+
+    def test_it_expires_within_a_day(self):
+        from jose import jwt
+        claims = jwt.decode(auth.create_bot_token("u1"), auth.SECRET_KEY, algorithms=[auth.ALGORITHM])
+        assert claims["scope"] == "bot"
+        assert claims["exp"] - _dt.datetime.utcnow().timestamp() <= 24 * 3600 + 5
+
+
+class TestSignInOnlyFromOurPages:
+    def test_a_post_from_another_site_is_refused(self, monkeypatch):
+        monkeypatch.setattr(auth.fb_auth, "verify_id_token", lambda token, **kw: pytest.fail("never checked"))
+        res = asyncio.run(auth.auth_firebase(_req(origin="https://evil.example", path="/auth/firebase"),
+                                             id_token="attacker-token", username=None))
+        assert res.status_code == 403

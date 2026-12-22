@@ -801,7 +801,7 @@ async def crash_ledger_page(request: Request):
         "stock_count": len(_STOCKS),
         "rounds_per_game": ROUNDS_PER_GAME,
         "daily_goal": DAILY_GOAL,
-        "universe_json": json.dumps(universe),
+        "universe_json": json.dumps(universe).replace("<", "\\u003c"),
         "universe_count": len(universe.get("stocks", [])),
     })
 

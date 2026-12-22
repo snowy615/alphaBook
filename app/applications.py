@@ -61,16 +61,18 @@ import re
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.templating import Jinja2Templates
 from openpyxl import Workbook
+
+from app.sheets import text_only
 from openpyxl.styles import Alignment
 from openpyxl.utils import get_column_letter
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
 from app import db as db_module
 from app import gcal
@@ -557,7 +559,7 @@ class RemindRequest(BaseModel):
 
 
 class BulkEmail(BaseModel):
-    user_ids: List[str]
+    user_ids: List[Annotated[str, StringConstraints(pattern=r"^[^/]{1,128}$")]]   # document ids, never paths
     subject: str
     message: str
     button: bool = True
@@ -2468,6 +2470,7 @@ def export_workbook(rows: List[Dict[str, Any]], filename: str) -> StreamingRespo
             cell.alignment = Alignment(wrap_text=cell.column in wrapped, vertical="top")
     ws.freeze_panes = "C2"   # headers and names stay put while scrolling
 
+    text_only(wb)   # nothing typed by a user runs as a formula
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)

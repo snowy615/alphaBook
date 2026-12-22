@@ -106,9 +106,7 @@ python -m uvicorn app.main:app --reload
 3.  **Check Firestore**: Go to Firebase Console -> Firestore Database. You should see a new document in the `users` collection.
 4.  **Trading**: Place an order on the trading page.
     - Verify `orders` and `trades` collections are created in Firestore.
-5.  **File Upload**:
-    - Build a simple form or use generic API tool to POST to `/files/upload` with a file and Authorization header (session cookie is handled by browser, but for external test you need auth).
-    - Easier: Just check that "Storage bucket initialized" appears in the server logs on validation startup.
+5.  **File storage**: check that "Storage bucket initialized" appears in the server logs on startup.
 
 ## 6. Deployment (Cloud Run + Firebase Hosting)
 

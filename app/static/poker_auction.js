@@ -3,6 +3,9 @@
 
   const GAME_ID = window.GAME_ID;
   const $ = (sel, root = document) => root.querySelector(sel);
+  // Player and team names are typed by players: escaped before they go into the page.
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   let pollTimer = null;
   let lastStateHash = "";
 
@@ -94,7 +97,7 @@
     const teams = state.teams || [];
     const teamRows = teams.map(t => `
       <div class="lobby-player">
-        <span class="lobby-name">${t.team_name}</span>
+        <span class="lobby-name">${esc(t.team_name)}</span>
       </div>
     `).join("");
 
@@ -135,7 +138,7 @@
       const hasBid = (state.bids_submitted || []).includes(t.team_id);
       return `
         <div class="pa-team-row ${isMine ? 'pa-mine' : ''}">
-          <span class="pa-team-name">${t.team_name} ${isMine ? '(You)' : ''}</span>
+          <span class="pa-team-name">${esc(t.team_name)} ${isMine ? '(You)' : ''}</span>
           <span class="pa-team-cards">${t.card_count} cards</span>
           <span class="pa-team-money">$${t.money}</span>
           <span class="pa-team-bid-status">${phase === 'bidding' ? (hasBid ? '✅' : '⏳') : ''}</span>
@@ -170,12 +173,12 @@
       const bidsHTML = Object.entries(bids).map(([tid, amt]) => {
         const t = teams.find(x => x.team_id === tid);
         const isWinner = tid === winner;
-        return `<span class="pa-bid-chip ${isWinner ? 'winner' : ''}">${t ? t.team_name : tid}: $${amt}</span>`;
+        return `<span class="pa-bid-chip ${isWinner ? 'winner' : ''}">${esc(t ? t.team_name : tid)}: $${amt}</span>`;
       }).join("");
 
       actionHTML = `
         <div class="pa-result-box">
-          <div class="pa-result-title">${winner ? `🎉 ${teams.find(t => t.team_id === winner)?.team_name || winner} wins!` : '❌ No bids — cards discarded'}</div>
+          <div class="pa-result-title">${winner ? `🎉 ${esc(teams.find(t => t.team_id === winner)?.team_name || winner)} wins!` : '❌ No bids — cards discarded'}</div>
           ${winner ? `<div class="pa-result-paid">Paid: <strong>$${paid}</strong> (2nd highest bid)</div>` : ''}
           <div class="pa-bids-row">${bidsHTML || '<span class="muted">No bids</span>'}</div>
         </div>
@@ -233,7 +236,7 @@
 
     const submitStatus = teams.map(t => {
       const done = (state.post_submitted || []).includes(t.team_id);
-      return `<span class="pa-submit-status ${done ? 'done' : ''}">${t.team_name}: ${done ? '✅' : '⏳'}</span>`;
+      return `<span class="pa-submit-status ${done ? 'done' : ''}">${esc(t.team_name)}: ${done ? '✅' : '⏳'}</span>`;
     }).join("");
 
     const adminBtn = state.is_host ? `
@@ -311,7 +314,7 @@
         <div class="pa-card-listing ${isOwnCard ? 'pa-own' : ''}">
           <div class="pa-card-listing-info">
             ${cardHTML(l.card)}
-            <span class="muted small">${l.team_name}</span>
+            <span class="muted small">${esc(l.team_name)}</span>
             ${bidCount > 0 ? `<span class="muted small">${bidCount} bid${bidCount !== 1 ? 's' : ''}</span>` : ''}
           </div>
           <div class="pa-card-listing-bid">${bidArea}</div>
@@ -368,7 +371,7 @@
         <div class="pa-final-row ${i < 3 ? 'pa-final-top' : ''}">
           <div class="pa-final-rank">${medals[i] || `#${i + 1}`}</div>
           <div class="pa-final-info">
-            <div class="pa-final-name">${t.team_name}</div>
+            <div class="pa-final-name">${esc(t.team_name)}</div>
             <div class="pa-final-hand">
               <span class="pa-hand-name">${hand.rank_name || '?'}</span>
               <span class="pa-hand-cards">${handCards.map(c => cardHTML(c, 'tiny')).join('')}</span>
@@ -397,7 +400,7 @@
       <div class="pa-history-row">
         <span class="pa-history-round">R${h.round}</span>
         <span class="pa-history-cards">${cardsHTML(h.cards, 'tiny')}</span>
-        <span class="pa-history-winner">${h.winner_team ? teams.find(t => t.team_id === h.winner_team)?.team_name || h.winner_team : '—'}</span>
+        <span class="pa-history-winner">${h.winner_team ? esc(teams.find(t => t.team_id === h.winner_team)?.team_name || h.winner_team) : '—'}</span>
         <span class="pa-history-paid">$${h.paid}</span>
       </div>
     `).join("");

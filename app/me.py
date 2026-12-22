@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from app import db as db_module
 from google.cloud import firestore
-from app.auth import current_user
+from app.auth import check_password, current_user
 from app.models import User, Trade as DBTrade, Order as DBOrder
 
 # In-memory state helpers
@@ -497,6 +497,15 @@ async def update_my_profile(
     update: Dict[str, Any] = {}
 
     if payload.membership is not None:
+        # The Analyst and Bootcamp passwords are short: wrong guesses are
+        # throttled (per person and overall) before they're even compared.
+        gated = (_ANALYST_PASSWORD if payload.membership in mb.ANALYST_MEMBERSHIPS
+                 else _BOOTCAMP_PASSWORD if payload.membership in mb.BOOTCAMP_MEMBERSHIPS else None)
+        if gated is not None and not await check_password("membership", str(user.id),
+                                                           payload.analyst_password, gated):
+            raise HTTPException(403, "Incorrect password for "
+                                + ("analyst" if payload.membership in mb.ANALYST_MEMBERSHIPS else "bootcamp")
+                                + " membership")
         err = mb.validate_membership_change(
             payload.membership, payload.analyst_password,
             _ANALYST_PASSWORD, _BOOTCAMP_PASSWORD,
@@ -603,9 +612,11 @@ async def upload_my_cv(
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF files are accepted")
 
-    content = await file.read()
+    content = await file.read(10 * 1024 * 1024 + 1)
     if len(content) > 10 * 1024 * 1024:  # 10 MB cap
         raise HTTPException(400, "File too large (max 10 MB)")
+    if not content.startswith(b"%PDF-"):   # a renamed file isn't a PDF, whatever it's called
+        raise HTTPException(400, "Only PDF files are accepted")
 
     # Fetch current profile to build the storage path by year/track
     doc = await db_module.db.collection("users").document(str(user.id)).get()

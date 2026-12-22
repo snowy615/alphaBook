@@ -47,7 +47,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from app import live
 from app.admin import require_admin
-from app.auth import current_user, current_user_for_polling
+from app.auth import check_password, current_user, current_user_for_polling
 from app.models import User
 
 log = logging.getLogger("uvicorn.error")
@@ -257,7 +257,8 @@ async def gate_page(request: Request):
 
 @router.post("/unlock")
 async def unlock(req: UnlockRequest, user: User = Depends(current_user)):
-    if not PASSWORD or req.password.strip() != PASSWORD:
+    if not await check_password("interview_oa", str(user.id), req.password, PASSWORD,
+                                per_person=5, overall=200):
         raise HTTPException(403, "That access code isn't right")
 
     uid = str(user.id)

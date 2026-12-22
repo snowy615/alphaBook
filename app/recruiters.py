@@ -153,6 +153,8 @@ async def export_xlsx(user: User = Depends(current_user)):
     import io
 
     from openpyxl import Workbook
+
+    from app.sheets import text_only
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
@@ -228,6 +230,7 @@ async def export_xlsx(user: User = Depends(current_user)):
         notes.append(line)
     notes.column_dimensions["A"].width = 70
 
+    text_only(wb)   # nothing typed by a user runs as a formula
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)

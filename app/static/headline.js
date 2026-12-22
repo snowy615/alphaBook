@@ -3,6 +3,9 @@
 
   const GAME_ID = window.GAME_ID;
   const $ = (sel, root = document) => root.querySelector(sel);
+  // Player and team names are typed by players: escaped before they go into the page.
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   let pollTimer = null;
   let lastStateHash = "";
   let priceChart = null;
@@ -74,7 +77,7 @@
     const players = state.players || [];
     const playerRows = players.map(p => `
       <div class="lobby-player">
-        <span class="lobby-name">${p.username}</span>
+        <span class="lobby-name">${esc(p.username)}</span>
       </div>
     `).join("");
 
@@ -262,7 +265,7 @@
       lbEl.innerHTML = lb.map((p, i) => `
         <div class="hl-lb-row ${i === 0 ? 'hl-lb-first' : ''}">
           <span class="lb-rank">#${i + 1}</span>
-          <span class="lb-name">${p.username}</span>
+          <span class="lb-name">${esc(p.username)}</span>
           <span class="hl-lb-pos" style="color:${p.position > 0 ? '#00b894' : p.position < 0 ? '#ff6b6b' : 'var(--muted)'};">
             ${p.position > 0 ? '+' : ''}${p.position}
           </span>
@@ -345,7 +348,7 @@
     const lbHTML = leaderboard.map((p, i) => `
       <div class="lb-row ${i === 0 ? 'lb-first' : ''}">
         <span class="lb-rank">#${i + 1}</span>
-        <span class="lb-name">${p.username}</span>
+        <span class="lb-name">${esc(p.username)}</span>
         <span class="lb-pnl ${p.pnl >= 0 ? 'positive' : 'negative'}">
           ${p.pnl >= 0 ? '+' : ''}${p.pnl.toFixed(2)}
         </span>

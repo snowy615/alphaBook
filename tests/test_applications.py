@@ -3060,9 +3060,9 @@ class TestScoringView:
                    "shortlisted_at": dt.datetime.now(dt.timezone.utc)},
             "ft": {"user_id": "ft", "username": "c", "status": ap.S_SUBMITTED, "event_ticket": "fast_track"},
         })
-        assert "openScoring('sub', 'cv')" in html and "openScoring('sub', 'interview')" not in html
-        assert "openScoring('sl', 'interview')" in html
-        assert "openScoring('ft', 'cv')" in html
+        assert "openScoring(&#34;sub&#34;, 'cv')" in html and "openScoring(&#34;sub&#34;, 'interview')" not in html
+        assert "openScoring(&#34;sl&#34;, 'interview')" in html
+        assert "openScoring(&#34;ft&#34;, 'cv')" in html
         assert "'written')" not in html and "'estimation')" not in html   # no separate sections
         assert "Score CV and answers" in html
         assert 'id="scOverlay"' in html and 'id="scNote"' in html
@@ -3355,7 +3355,7 @@ class TestAutomaticShortlist:
         assert "Automatically shortlisted by priya" in html
         assert 'data-stage="fasttrack"' in row("ft") and 'data-stage="screen"' in row("s")
         assert 'data-stage="fasttrack">Fast-Track' in html
-        assert "autoShortlist('s')" in html and "Score onsite CV" in html
+        assert "autoShortlist(&#34;s&#34;)" in html and "Score onsite CV" in html
 
 
 def test_the_scoring_guide_has_both_cv_rubrics_and_the_auto_shortlist_criteria(monkeypatch):
@@ -4094,7 +4094,7 @@ class TestCardComments:
         }})
         assert ">Comments<" in html
         assert "Strong maths, thin on markets" in html and "priya · 04 Oct, 09:30" in html
-        assert "openComment('u1')" in html
+        assert "openComment(&#34;u1&#34;)" in html
 
     def test_no_comments_says_so(self, monkeypatch):
         html = self._render(monkeypatch, {"status": ap.S_SUBMITTED, "programme": mb.M_QUANT_ANALYST})
@@ -4877,7 +4877,7 @@ class TestConfirmEmailByHand:
         html = self._page()
         assert "waiting for email code (4 sent)" in html
         assert "last 14 Oct, 21:40" in html
-        assert "confirmEmail('u1', 'jo@keble.ox.ac.uk', this)" in html
+        assert "confirmEmail(&#34;u1&#34;, &#34;jo@keble.ox.ac.uk&#34;, this)" in html
         assert "Confirm Oxford email" in html
 
     def test_confirming_unblocks_them_and_tells_them(self, monkeypatch):
@@ -5286,7 +5286,7 @@ class TestReviewerMessages:
         request = Request({"type": "http", "method": "GET", "path": "/apply/admin", "headers": [],
                            "query_string": b"", "server": ("t", 80), "scheme": "http", "root_path": ""})
         html = asyncio.run(ap.admin_applications(request, User(id="r1", username="haole"))).body.decode()
-        assert 'id="dnote-u1"' in html and "sendMessage('u1', this)" in html
+        assert 'id="dnote-u1"' in html and "sendMessage(&#34;u1&#34;, this)" in html
         assert "Email Jo · 1 sent" in html and "Hello there" in html
         assert "body: JSON.stringify({ decision, message: note || null })" in html
         assert "Anything typed and not yet sent" in html and "if (el && !el.value) el.value = value;" in html

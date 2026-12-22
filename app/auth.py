@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio, os, datetime as dt, hashlib, html, logging, re, secrets, time
+import asyncio, os, datetime as dt, hashlib, hmac, html, logging, re, secrets, time
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Request, Form, HTTPException, status
@@ -17,6 +17,10 @@ from app.models import User
 # ----- config -----
 log = logging.getLogger("auth")
 SECRET_KEY = os.getenv("SECRET_KEY", "devsecret_change_me")
+# The fallback is in this public repo: anyone could sign a session for any
+# account with it. Cloud Run (K_SERVICE set) refuses to start without a real key.
+if os.getenv("K_SERVICE") and SECRET_KEY in ("", "devsecret_change_me"):
+    raise RuntimeError("SECRET_KEY must be set to a private value in production")
 ALGORITHM = "HS256"
 COOKIE_NAME = "__session"  # Firebase Hosting ONLY forwards cookies named __session
 COOKIE_MAX_AGE = 60 * 60 * 24 * 7  # 7 days
@@ -84,10 +88,24 @@ async def _send_branded_verification_email(email: str, username: str) -> None:
         cta_url=link,
     )
 
-def create_token(user_id: str, max_age: int = COOKIE_MAX_AGE) -> str:
+def create_token(user_id: str, max_age: int = COOKIE_MAX_AGE, scope: Optional[str] = None) -> str:
     # user_id is the Firestore Document ID string
     exp = dt.datetime.utcnow() + dt.timedelta(seconds=max_age)
-    return jwt.encode({"sub": user_id, "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
+    claims = {"sub": user_id, "exp": exp}
+    if scope:
+        claims["scope"] = scope
+    return jwt.encode(claims, SECRET_KEY, algorithm=ALGORITHM)
+
+
+# Tokens pasted into a trading bot get shared and committed far more than
+# cookies do, so they're not sign-ins: a "bot" token only works on the order
+# and market endpoints a bot uses (current_bot_user), for a day.
+BOT_SCOPE = "bot"
+BOT_TOKEN_SECONDS = 24 * 60 * 60
+
+
+def create_bot_token(user_id: str) -> str:
+    return create_token(user_id, BOT_TOKEN_SECONDS, scope=BOT_SCOPE)
 
 # One person, one account: when someone ended up with two (a Gmail and an
 # Oxford sign-up, say), an admin merges them. The extra account's user doc
@@ -113,13 +131,17 @@ async def resolve_account(uid: str):
     return uid, data
 
 
-async def get_user_from_token(token: str) -> Optional[User]:
+async def get_user_from_token(token: str, scopes: tuple = ()) -> Optional[User]:
+    """The account a token signs in as. A scoped token (a bot's) only counts
+    where that scope is allowed."""
     try:
         data = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         uid = data.get("sub")
         if not uid: return None
     except JWTError as e:
         log.warning("JWT decode failed: %s", e)
+        return None
+    if data.get("scope") and data["scope"] not in scopes:
         return None
     
     uid, u_data = await resolve_account(uid)
@@ -148,10 +170,8 @@ def _make_redirect_with_cookie(request: Request, token: str, url: str = "/") -> 
     )
     return resp
 
-async def current_user(
-    request: Request,
-    creds: HTTPAuthorizationCredentials = Depends(http_bearer),
-) -> User:
+async def _user_from_request(request: Request, creds: Optional[HTTPAuthorizationCredentials],
+                             scopes: tuple = ()) -> User:
     # 1) Cookie
     token = request.cookies.get(COOKIE_NAME)
     # 2) Bearer
@@ -160,7 +180,7 @@ async def current_user(
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
-    user = await get_user_from_token(token)
+    user = await get_user_from_token(token, scopes)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
@@ -169,6 +189,23 @@ async def current_user(
         raise HTTPException(status_code=403, detail="Account has been suspended")
 
     return user
+
+
+async def current_user(
+    request: Request,
+    creds: HTTPAuthorizationCredentials = Depends(http_bearer),
+) -> User:
+    """The signed-in account (a session cookie or a full sign-in token)."""
+    return await _user_from_request(request, creds)
+
+
+async def current_bot_user(
+    request: Request,
+    creds: HTTPAuthorizationCredentials = Depends(http_bearer),
+) -> User:
+    """Like current_user, and a bot's token works too: only for the
+    endpoints a trading bot calls."""
+    return await _user_from_request(request, creds, (BOT_SCOPE,))
 
 # Pages that poll once a second (a game table) would otherwise read the
 # user's document on every poll. This dependency remembers who a token
@@ -269,6 +306,16 @@ async def _discard_fresh_firebase_user(uid: str) -> None:
         log.warning("auth: couldn't discard refused sign-up %s", uid)
 
 
+USERNAME_MAX = 30
+
+
+def clean_username(raw: Optional[str]) -> str:
+    """A username with anything but letters, digits, spaces and _ . - taken
+    out, spaces collapsed, at most USERNAME_MAX characters."""
+    kept = re.sub(r"[^\w .-]", "", raw or "")
+    return " ".join(kept.split())[:USERNAME_MAX].strip()
+
+
 @router.post("/auth/firebase", include_in_schema=False)
 async def auth_firebase(request: Request, id_token: str = Form(...), username: str = Form(None)):
     """
@@ -278,8 +325,13 @@ async def auth_firebase(request: Request, id_token: str = Form(...), username: s
     Finds or creates a User in Firestore.
     Sets a session cookie.
     """
+    # Only our own sign-in pages post here: another site can't sign a
+    # visitor into the attacker's account (login CSRF).
+    if not _from_own_page(request):
+        return JSONResponse({"status": "error", "message": "Sign in from alphabook.uk."}, status_code=403)
     try:
-        decoded_token = fb_auth.verify_id_token(id_token)
+        # check_revoked: a disabled or signed-out-everywhere Firebase account doesn't get in.
+        decoded_token = fb_auth.verify_id_token(id_token, check_revoked=True)
         firebase_uid = decoded_token['uid']
         email = decoded_token.get('email', '')
         email_verified = bool(decoded_token.get('email_verified'))
@@ -317,6 +369,9 @@ async def auth_firebase(request: Request, id_token: str = Form(...), username: s
             if not username:
                 # Fallback: use email part or random
                 username = email.split('@')[0] if email else f"user_{firebase_uid[:6]}"
+            # Usernames are shown to other players all over the site: letters,
+            # digits, spaces and _ . - only, so a name can never carry markup.
+            username = clean_username(username) or f"user_{firebase_uid[:6]}"
             
             # Check username uniqueness
             # Firestore query for username
@@ -383,26 +438,50 @@ async def auth_firebase(request: Request, id_token: str = Form(...), username: s
         )
         return response
 
-    except Exception as e:
+    except Exception:
         log.exception("Firebase auth failed")
-        return JSONResponse({"status": "error", "message": str(e)}, status_code=401)
+        return JSONResponse({"status": "error", "message": "Sign-in failed. Please try again."}, status_code=401)
+
+
+FIREBASE_PASSWORD_URL = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"
+
+
+async def _firebase_password_ok(email: str, password: str) -> bool:
+    """Whether Firebase accepts this email and password (nothing is kept)."""
+    key = os.getenv("FIREBASE_API_KEY", "")
+    if not key or not password:
+        return False
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(FIREBASE_PASSWORD_URL, params={"key": key},
+                                  json={"email": email, "password": password, "returnSecureToken": False})
+        return r.status_code == 200
+    except httpx.HTTPError:
+        log.warning("auth: couldn't reach Firebase to check a username sign-in")
+        return False
 
 
 @router.post("/auth/resolve-username", include_in_schema=False)
-async def resolve_username(username: str = Form(...)):
+async def resolve_username(request: Request, username: str = Form(...), password: str = Form("")):
     """
     Firebase signs in by email, not username — this looks up the email
     behind a username so the login page can run a username-typed login
     through the exact same Firebase flow as an email-typed one, instead of
     the separate (admin-only) direct-login path.
 
-    Not found and found-but-no-email are reported the same way, so this
-    doesn't become a way to probe which usernames exist.
+    The email is only handed back once the password for that username checks
+    out with Firebase, so usernames (public on the leaderboard) can't be
+    turned into email addresses. Wrong guesses are throttled. Not found,
+    no email and a wrong password all get the same answer.
     """
+    who = _client_ip(request)
+    await _throttle("username_login", who, per_person=10, overall=300)
     q = db_module.db.collection("users").where("username", "==", username).limit(1)
     docs = await q.get()
     email = (docs[0].to_dict() or {}).get("email") if docs else None
-    if not email:
+    if not email or not await _firebase_password_ok(email, password):
+        await _record_failure("username_login", who)
         return JSONResponse({"status": "error", "message": "Invalid credentials"}, status_code=404)
     return JSONResponse({"status": "ok", "email": email})
 
@@ -469,7 +548,12 @@ ADMIN_UID = "admin_user_id"  # Must match the UID used in main.py startup
 @router.post("/auth/direct", include_in_schema=False)
 async def direct_login(request: Request, username: str = Form(...), password: str = Form(...)):
     """Direct username/password login – used for admin access from the normal login page."""
-    if not ADMIN_PASSWORD or username != ADMIN_USERNAME or password != ADMIN_PASSWORD:
+    try:
+        ok = await check_password("admin", _client_ip(request), password, ADMIN_PASSWORD,
+                                  per_person=5, overall=20)
+    except HTTPException as e:
+        return JSONResponse({"status": "error", "message": e.detail}, status_code=e.status_code)
+    if not ok or not hmac.compare_digest(username.encode(), ADMIN_USERNAME.encode()):
         return JSONResponse({"status": "error", "message": "Invalid credentials"}, status_code=401)
 
     # Ensure admin user doc exists in Firestore
@@ -601,7 +685,8 @@ def _client_ip(request: Request) -> str:
     """The visitor's address: Firebase Hosting and Cloud Run put the original
     client first in X-Forwarded-For."""
     forwarded = request.headers.get("x-forwarded-for", "")
-    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "") or "unknown"
+    client = getattr(request, "client", None)
+    return forwarded.split(",")[0].strip() or (client.host if client else "") or "unknown"
 
 
 async def _within_limit(doc_id: str, window: dt.timedelta, limit: int, min_gap: Optional[dt.timedelta] = None) -> bool:
@@ -616,6 +701,54 @@ async def _within_limit(doc_id: str, window: dt.timedelta, limit: int, min_gap: 
         return False
     await ref.set({"times": times + [now]})
     return True
+
+
+# ── Shared passwords: throttled ─────────────────────────────────────────────
+# The admin login, the Analyst/Bootcamp membership passwords and the
+# interview assessment's access code are short shared secrets. Wrong guesses
+# are counted per person (or per connection, before sign-in) and across
+# everyone, so they can't be brute-forced however many accounts or addresses
+# are used: past either limit, every guess is refused until the window passes.
+PASSWORD_ATTEMPTS = "password_attempts"
+PASSWORD_WINDOW = dt.timedelta(minutes=15)
+
+
+async def _recent_failures(doc_id: str) -> List[dt.datetime]:
+    doc = await db_module.db.collection(PASSWORD_ATTEMPTS).document(doc_id).get()
+    now = _now()
+    return [t for t in ((doc.to_dict() or {}).get("times") or [])
+            if _as_utc(t) and now - _as_utc(t) < PASSWORD_WINDOW] if doc.exists else []
+
+
+def _attempt_keys(kind: str, who: str, per_person: int, overall: int) -> List[tuple]:
+    return [(f"{kind}__all", overall)] + ([(f"{kind}_{_hash(who)}", per_person)] if who else [])
+
+
+async def _throttle(kind: str, who: str, *, per_person: int = 5, overall: int = 30) -> None:
+    """Raise 429 if ``who``, or everyone together, has had too many wrong
+    guesses at ``kind`` in the last PASSWORD_WINDOW."""
+    for key, limit in _attempt_keys(kind, who, per_person, overall):
+        if len(await _recent_failures(key)) >= limit:
+            raise HTTPException(429, "Too many wrong attempts. Try again in 15 minutes.")
+
+
+async def _record_failure(kind: str, who: str) -> None:
+    for key, _ in _attempt_keys(kind, who, 0, 0):
+        recent = await _recent_failures(key)
+        await db_module.db.collection(PASSWORD_ATTEMPTS).document(key).set({"times": recent + [_now()]})
+
+
+async def check_password(kind: str, who: str, given: Optional[str], expected: str, *,
+                         per_person: int = 5, overall: int = 30) -> bool:
+    """Whether ``given`` is the shared password ``expected``, compared in
+    constant time. Raises 429 once there have been too many wrong guesses
+    from ``who`` or from everyone for this ``kind``; an unset password
+    never matches."""
+    await _throttle(kind, who, per_person=per_person, overall=overall)
+    if expected and hmac.compare_digest((given or "").strip().encode(), expected.encode()):
+        return True
+    await _record_failure(kind, who)
+    return False
 
 
 @router.post("/auth/email-link", include_in_schema=False)
@@ -858,7 +991,7 @@ def logout_get():
 # ----- JSON helpers -----
 @router.get("/session/token")
 async def session_token(user: User = Depends(current_user)):
-    return {"access_token": create_token(str(user.id)), "token_type": "bearer"}
+    return {"access_token": create_bot_token(str(user.id)), "token_type": "bearer"}
 
 @router.get("/whoami", include_in_schema=False)
 async def whoami(user: User = Depends(current_user)):

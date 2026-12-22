@@ -140,7 +140,9 @@
   }
 
   function judgingCsv() {
-    const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+    // A cell starting = + - @ would run as a formula in Excel: a ' in front keeps it text.
+    const q = (v) => { let s = String(v == null ? "" : v); if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return `"${s.replace(/"/g, '""')}"`; };
     const lines = [["Rank", "Name", "Email", "Group", "Team", "Bonus", "Pitch", "Attendance %", "Extra credit", "Final", "Outcome"].join(",")];
     data.ranking.forEach((r) => lines.push([r.rank, r.name, r.email, r.project, r.team, r.bonus, r.score, r.attendance,
       r.extra ? "yes" : "", r.final, r.converted ? "converted" : r.decision].map(q).join(",")));

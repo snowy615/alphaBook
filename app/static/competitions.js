@@ -153,7 +153,7 @@
             <div class="cmp-row-meta">
               host ${esc(c.host_name || "—")} ·
               ${c.entrants} entrant${c.entrants === 1 ? "" : "s"}
-              ${c.status !== "finished" ? ` · code <span class="cmp-code">${esc(c.code)}</span>` : ""}
+              ${c.status !== "finished" && c.code ? ` · code <span class="cmp-code">${esc(c.code)}</span>` : ""}
             </div>
             <div class="cmp-row-format">${esc(formatLine(c))}</div>
           </div>

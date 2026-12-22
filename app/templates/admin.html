@@ -373,11 +373,11 @@
             <td>
               {% if not u.is_admin %}
               {% if u.is_blacklisted %}
-              <button class="action-btn btn-unblacklist" onclick="unblacklistUser('{{ u.id }}')">Unban</button>
+              <button class="action-btn btn-unblacklist" onclick="unblacklistUser({{ (u.id)|tojson|forceescape }})">Unban</button>
               {% else %}
-              <button class="action-btn btn-blacklist" onclick="blacklistUser('{{ u.id }}')">Ban</button>
+              <button class="action-btn btn-blacklist" onclick="blacklistUser({{ (u.id)|tojson|forceescape }})">Ban</button>
               {% endif %}
-              <button class="action-btn btn-delete" onclick="deleteUser('{{ u.id }}', '{{ u.username }}')">Delete</button>
+              <button class="action-btn btn-delete" onclick="deleteUser({{ (u.id)|tojson|forceescape }}, {{ (u.username)|tojson|forceescape }})">Delete</button>
               {% endif %}
             </td>
           </tr>
@@ -454,28 +454,28 @@
 
               <!-- 2) Pause / Resume -->
               {% if game.is_paused %}
-              <button class="action-btn btn-game" onclick="resumeGame('{{ game.type }}', '{{ game.id }}', '{{ game.symbol }}')">
+              <button class="action-btn btn-game" onclick="resumeGame({{ (game.type)|tojson|forceescape }}, {{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }})">
                 Resume
               </button>
               {% else %}
-              <button class="action-btn btn-game" onclick="pauseGame('{{ game.type }}', '{{ game.id }}', '{{ game.symbol }}')">
+              <button class="action-btn btn-game" onclick="pauseGame({{ (game.type)|tojson|forceescape }}, {{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }})">
                 Pause
               </button>
               {% endif %}
 
               <!-- 3) Show / Hide -->
               {% if game.is_visible %}
-              <button class="action-btn btn-game" onclick="hideGame('{{ game.type }}', '{{ game.id }}', '{{ game.symbol }}')">
+              <button class="action-btn btn-game" onclick="hideGame({{ (game.type)|tojson|forceescape }}, {{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }})">
                 Hide
               </button>
               {% else %}
-              <button class="action-btn btn-game" onclick="showGame('{{ game.type }}', '{{ game.id }}', '{{ game.symbol }}')">
+              <button class="action-btn btn-game" onclick="showGame({{ (game.type)|tojson|forceescape }}, {{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }})">
                 Show
               </button>
               {% endif %}
 
               <!-- 4) Delete -->
-              <button class="action-btn btn-game" onclick="deleteGame('{{ game.type }}', '{{ game.id }}', '{{ game.symbol }}')">
+              <button class="action-btn btn-game" onclick="deleteGame({{ (game.type)|tojson|forceescape }}, {{ (game.id)|tojson|forceescape }}, {{ (game.symbol)|tojson|forceescape }})">
                 Delete
               </button>
             </td>

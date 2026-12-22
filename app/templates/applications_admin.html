@@ -785,9 +785,9 @@
           {% if is_admin and r.status in ("cv", "oa_ready") %}
           <div class="apa-toolbar">
             {% if r.needs_email_code %}
-            <button class="btn ghost" onclick="confirmEmail('{{ r.user_id }}', '{{ r.oxford_email }}', this)">Confirm Oxford email</button>
+            <button class="btn ghost" onclick="confirmEmail({{ (r.user_id)|tojson|forceescape }}, {{ (r.oxford_email)|tojson|forceescape }}, this)">Confirm Oxford email</button>
             {% endif %}
-            <button class="btn ghost" onclick="remind('{{ r.user_id }}', this)">
+            <button class="btn ghost" onclick="remind({{ (r.user_id)|tojson|forceescape }}, this)">
               {% if r.last_reminded_at %}Remind again{% else %}Send reminder{% endif %}
             </button>
           </div>
@@ -829,7 +829,10 @@
 
         {% if r.linkedin %}
         <p style="margin:-6px 0 18px;font-size:13px;">
-          <a href="{{ r.linkedin }}" target="_blank" rel="noopener">{{ r.linkedin }} ↗</a>
+          {# Typed by the applicant: only a web address becomes a link (never javascript: and the like). #}
+          {% if r.linkedin.lower().startswith(("https://", "http://")) and " " not in r.linkedin %}
+          <a href="{{ r.linkedin }}" target="_blank" rel="noopener noreferrer">{{ r.linkedin }} ↗</a>
+          {% else %}{{ r.linkedin }}{% endif %}
         </p>
         {% endif %}
 
@@ -887,9 +890,9 @@
           </div>
 
           <div class="apa-score-buttons">
-            <button type="button" class="btn primary" onclick="openScoring('{{ r.user_id }}', 'cv')">{% if r.is_fast_tracked %}Score onsite CV{% else %}Score CV and answers{% endif %}</button>
+            <button type="button" class="btn primary" onclick="openScoring({{ (r.user_id)|tojson|forceescape }}, 'cv')">{% if r.is_fast_tracked %}Score onsite CV{% else %}Score CV and answers{% endif %}</button>
             {% if can_interview %}
-            <button type="button" class="btn" onclick="openScoring('{{ r.user_id }}', 'interview')">Interview</button>
+            <button type="button" class="btn" onclick="openScoring({{ (r.user_id)|tojson|forceescape }}, 'interview')">Interview</button>
             {% endif %}
           </div>
 
@@ -934,7 +937,7 @@
           {% else %}
           <p class="msp-muted" style="font-size:13px;margin:4px 0 10px;">No comments yet.</p>
           {% endif %}
-          <button type="button" class="btn ghost" onclick="openComment('{{ r.user_id }}')">{% if m.get("note") %}Edit my comment{% else %}Add a comment{% endif %}</button>
+          <button type="button" class="btn ghost" onclick="openComment({{ (r.user_id)|tojson|forceescape }})">{% if m.get("note") %}Edit my comment{% else %}Add a comment{% endif %}</button>
 
           <script type="application/json" id="score-data-{{ r.user_id }}">{{ {
             "name": r.full_name or r.username,
@@ -999,7 +1002,7 @@
           <p class="msp-muted" style="margin:0 0 14px;">They haven't submitted their availability yet.</p>
           {% endif %}
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 6px;">
-            <button type="button" class="btn ghost" onclick="requestAvailability('{{ r.user_id }}', this)"
+            <button type="button" class="btn ghost" onclick="requestAvailability({{ (r.user_id)|tojson|forceescape }}, this)"
                     data-name="{{ r.full_name or r.username }}" data-booked="{{ '1' if r.interview_booked else '' }}"
                     >{{ "Request new availability" if r.interview_booked else "Request more availability" }}</button>
             {% set rq = r.last_availability_request %}
@@ -1047,25 +1050,25 @@
              decision is attributed and shown below, visible to everyone. -->
         {% macro reject_later_button(r) %}
           <button class="btn apa-reject-later{% if r.reject_later %} is-on{% endif %}" data-on="{{ '1' if r.reject_later else '' }}"
-                  onclick="toggleRejectLater('{{ r.user_id }}', this)">{{ "Remove reject later" if r.reject_later else "Reject later" }}</button>
+                  onclick="toggleRejectLater({{ (r.user_id)|tojson|forceescape }}, this)">{{ "Remove reject later" if r.reject_later else "Reject later" }}</button>
           {% if r.reject_later %}<span class="msp-muted" style="font-size:12.5px;">Marked by {{ r.reject_later.by }}{% if r.reject_later.at %}, {{ r.reject_later.at.strftime("%d %b %H:%M") }}{% endif %}</span>{% endif %}
         {% endmacro %}
         {% macro move_button(r) %}{% if r.can_move_to_bootcamp %}
           <button class="btn ghost apa-move" data-name="{{ r.full_name or r.username }}" data-from="{{ r.programme }}"
                   data-to="{{ r.programme | replace('Analyst', 'Bootcamp') }}" data-endpoint="move-to-bootcamp"
-                  onclick="moveProgramme('{{ r.user_id }}', this)">Move to {{ r.programme | replace('Analyst', 'Bootcamp') }}</button>
+                  onclick="moveProgramme({{ (r.user_id)|tojson|forceescape }}, this)">Move to {{ r.programme | replace('Analyst', 'Bootcamp') }}</button>
         {% elif r.can_move_to_analyst %}
           <button class="btn ghost apa-move" data-name="{{ r.full_name or r.username }}" data-from="{{ r.programme }}"
                   data-to="{{ r.programme | replace('Bootcamp', 'Analyst') }}" data-endpoint="move-to-analyst"
-                  onclick="moveProgramme('{{ r.user_id }}', this)">Move to {{ r.programme | replace('Bootcamp', 'Analyst') }}</button>
+                  onclick="moveProgramme({{ (r.user_id)|tojson|forceescape }}, this)">Move to {{ r.programme | replace('Bootcamp', 'Analyst') }}</button>
         {% endif %}{% endmacro %}
         {% if r.status == "submitted" %}
         <textarea class="apa-dnote" id="dnote-{{ r.user_id }}" rows="2" maxlength="2000"
                   placeholder="Optional: a personal note to add to the email they get when you shortlist, accept or reject"></textarea>
         <div class="apa-decide">
-          <button class="btn primary" onclick="decide('{{ r.user_id }}', 'shortlist')">Shortlist for interview</button>
-          <button class="btn" onclick="autoShortlist('{{ r.user_id }}')">Automatic shortlist</button>
-          <button class="btn ghost" onclick="decide('{{ r.user_id }}', 'reject')">Reject</button>
+          <button class="btn primary" onclick="decide({{ (r.user_id)|tojson|forceescape }}, 'shortlist')">Shortlist for interview</button>
+          <button class="btn" onclick="autoShortlist({{ (r.user_id)|tojson|forceescape }})">Automatic shortlist</button>
+          <button class="btn ghost" onclick="decide({{ (r.user_id)|tojson|forceescape }}, 'reject')">Reject</button>
           {{ reject_later_button(r) }}
           {{ move_button(r) }}
         </div>
@@ -1079,10 +1082,10 @@
         <textarea class="apa-dnote" id="dnote-{{ r.user_id }}" rows="2" maxlength="2000"
                   placeholder="Optional: a personal note to add to the email they get when you shortlist, accept or reject"></textarea>
         <div class="apa-decide">
-          <button class="btn primary" onclick="decide('{{ r.user_id }}', 'accept')">Accept</button>
-          <button class="btn ghost" onclick="decide('{{ r.user_id }}', 'reject')">Reject</button>
+          <button class="btn primary" onclick="decide({{ (r.user_id)|tojson|forceescape }}, 'accept')">Accept</button>
+          <button class="btn ghost" onclick="decide({{ (r.user_id)|tojson|forceescape }}, 'reject')">Reject</button>
           <button class="btn apa-waitlist{% if r.waitlist %} is-on{% endif %}" data-on="{{ '1' if r.waitlist else '' }}"
-                  onclick="toggleWaitlist('{{ r.user_id }}', this)">{{ "Remove from waitlist" if r.waitlist else "Interviewed + waitlist" }}</button>
+                  onclick="toggleWaitlist({{ (r.user_id)|tojson|forceescape }}, this)">{{ "Remove from waitlist" if r.waitlist else "Interviewed + waitlist" }}</button>
           {% if r.waitlist %}<span class="msp-muted" style="font-size:12.5px;">Waitlisted by {{ r.waitlist.by }}{% if r.waitlist.at %}, {{ r.waitlist.at.strftime("%d %b %H:%M") }}{% endif %}</span>{% endif %}
           {{ reject_later_button(r) }}
           {{ move_button(r) }}
@@ -1103,7 +1106,7 @@
             <input class="apa-msg-subject" id="msubj-{{ r.user_id }}" maxlength="200" placeholder="Subject (optional): Alpha Fund: a message about your application">
             <textarea class="apa-msg-text" id="mtext-{{ r.user_id }}" rows="4" maxlength="5000"
                       placeholder="Write your message. It's sent from Alpha Fund, signed with your name, to their Oxford and personal addresses."></textarea>
-            <button class="btn primary" onclick="sendMessage('{{ r.user_id }}', this)">Send email</button>
+            <button class="btn primary" onclick="sendMessage({{ (r.user_id)|tojson|forceescape }}, this)">Send email</button>
           </div>
           {% if r.messages %}
           <ul class="apa-msg-log">
@@ -1120,11 +1123,11 @@
                delete removes the application outright. Both admin-only. -->
           <div class="apa-danger">
             {% if r.status not in ("cv", "oa_ready") %}
-            <button class="btn ghost" onclick="redoApplication('{{ r.user_id }}', '{{ (r.full_name or r.username) | e }}')">
+            <button class="btn ghost" onclick="redoApplication({{ (r.user_id)|tojson|forceescape }}, {{ ((r.full_name or r.username))|tojson|forceescape }})">
               Let them redo the assessment
             </button>
             {% endif %}
-            <button class="btn ghost apa-danger-btn" onclick="deleteApplication('{{ r.user_id }}', '{{ (r.full_name or r.username) | e }}')">
+            <button class="btn ghost apa-danger-btn" onclick="deleteApplication({{ (r.user_id)|tojson|forceescape }}, {{ ((r.full_name or r.username))|tojson|forceescape }})">
               Delete application
             </button>
           </div>

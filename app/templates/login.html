@@ -161,6 +161,7 @@
             try {
               const formData = new FormData();
               formData.append("username", identifier);
+              formData.append("password", password);   // the email only comes back for the right password
               const res = await fetch("/auth/resolve-username", { method: "POST", body: formData, credentials: "include" });
               if (res.ok) {
                 identifier = (await res.json()).email;

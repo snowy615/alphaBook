@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import datetime as dt
 import logging
 import os
@@ -75,6 +76,9 @@ def _wrap(title: str, body_html: str, cta_label: Optional[str] = None, cta_url: 
     says who sent it and why: mail filters (Oxford's included) score a bare
     fragment with a button and no sender identity as likely phishing.
     """
+    # Titles and button labels are plain text (a subject a reviewer typed can't add markup).
+    title = html.escape(title or "")
+    cta_label = html.escape(cta_label) if cta_label else cta_label
     cta = ""
     if cta_label and cta_url:
         cta = f'''
