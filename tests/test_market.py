@@ -80,20 +80,35 @@ class TestPrices:
         monkeypatch.setattr(md, "us_market_open", lambda now=None: True)
         md._accept("AAPL", 300.0, 1_790_000_000, "finnhub")
         md.set_hint_mid("AAPL", 330.0)          # the room pushing hard
+        worst = 0.0
         for _ in range(500):
             md._last_synth_step["AAPL"] = 0
             md._synth_step("AAPL")
-        lean = abs(md.get_ref_price("AAPL") - 300.0) / 300.0 * 10_000
-        assert lean <= md.MID_NUDGE_MAX_BP + 3       # can lean a little, never wander
+            worst = max(worst, abs(md.get_ref_price("AAPL") - 300.0) / 300.0 * 10_000)
+        assert worst <= md.MID_NUDGE_MAX_BP + md.BAND_OPEN_BP + 0.01   # can lean and wobble, never wander
 
-    def test_no_drift_while_the_market_is_closed(self, monkeypatch):
+    def test_a_closed_market_still_moves_but_stays_near_the_last_close(self, monkeypatch):
         monkeypatch.setattr(md, "_fast_tick_sec", 0)
         monkeypatch.setattr(md, "us_market_open", lambda now=None: False)
         md._accept("TSLA", 355.77, 1_790_000_000, "finnhub")
-        for _ in range(50):
+        seen = set()
+        for _ in range(300):
             md._last_synth_step["TSLA"] = 0
             md._synth_step("TSLA")
-        assert md.get_ref_price("TSLA") == pytest.approx(355.77)
+            price = md.get_ref_price("TSLA")
+            seen.add(round(price, 2))
+            assert abs(price - 355.77) / 355.77 * 100 <= md.BAND_CLOSED_PCT + 1e-9
+        assert len(seen) > 50                               # it's alive
+
+    def test_history_is_kept_for_the_lobby_charts(self, monkeypatch):
+        monkeypatch.setattr(md, "_fast_tick_sec", 0)
+        monkeypatch.setattr(md, "HISTORY_EVERY_SEC", 0)
+        md._history.pop("NVDA", None)
+        md._accept("NVDA", 134.92, 1_790_000_000, "finnhub")
+        for _ in range(5):
+            md._last_synth_step["NVDA"] = 0
+            md._synth_step("NVDA")
+        assert 1 <= len(md.history("NVDA")) <= md.HISTORY_POINTS
 
     def test_market_hours(self):
         ny = lambda *a: dt.datetime(*a, tzinfo=md._NEW_YORK)
@@ -118,6 +133,7 @@ class TestPrices:
 
         got = asyncio.run(md._fetch_finnhub(Client(), "AAPL"))
         assert got == (327.98, 1_790_000_000)
+        assert md.prev_close("AAPL") == 325.0                            # for the day's change
         assert seen["headers"]["X-Finnhub-Token"] == "test-key"     # in a header, not the URL
         assert "test-key" not in seen["url"]
 
@@ -136,3 +152,27 @@ class TestPrices:
         md._synth["META"] = 614.0
         asyncio.run(md._read_cache("META"))
         assert md.get_official_price("META") == 728.28 and md.get_ref_price("META") == 728.28
+
+
+class TestLobbyFeed:
+    def test_one_poll_has_prices_history_and_recent_trades(self, monkeypatch):
+        from decimal import Decimal
+        from app import main as app_main, trade_tape
+        from app.order_book import Order
+        from app.state import books
+        monkeypatch.setattr(app_main, "market_data_refresh", lambda s: None)
+
+        async def no_tick(s):
+            return None
+        monkeypatch.setattr(app_main.market_maker, "request_tick", no_tick)
+        books.pop("ZZZT", None)
+        books["ZZZT"].add(Order(id="b", user_id="mm", side="BUY", price=Decimal("99"), qty=Decimal("5")))
+        books["ZZZT"].add(Order(id="a", user_id="mm", side="SELL", price=Decimal("101"), qty=Decimal("5")))
+        trade_tape.record("ZZZT", 100, 3, "x", "y", taker_side="BUY", kind="bot")
+        out = asyncio.run(app_main.market_live(symbols="ZZZT", history=1))
+        m = out["markets"]["ZZZT"]
+        assert (m["bid"], m["ask"], m["price"]) == (99.0, 101.0, 100.0)
+        assert "history" in m
+        assert out["trades"][0]["symbol"] == "ZZZT" and out["trades"][0]["side"] == "BUY"
+        assert "x" not in str(out["trades"])                    # no player names in the public feed
+        books.pop("ZZZT", None)

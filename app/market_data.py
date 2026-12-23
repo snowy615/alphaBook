@@ -16,12 +16,13 @@ Where a price comes from, best first:
    real price and fall back to stale seeds.
 4. **Static seeds**, only until one of the above answers.
 
-Between real quotes the displayed (synthetic) price moves a little around
-the real one, so the market has life without wandering from reality: it's
-pulled hard toward the real price, a jump of more than ``SNAP_PCT`` snaps
-straight to it, order-book pressure can only nudge it within
-``MID_NUDGE_MAX_BP``, and there's no random drift while the US market is
-closed (a closed market doesn't move).
+Between real quotes the displayed (synthetic) price keeps moving around the
+real one, so the market is alive whenever anyone is playing, not only during
+US hours: a mean-reverting random walk pulled back toward the real price
+(gently while the US market is closed, harder while it's open so it tracks
+live quotes), held within ``BAND_OPEN_BP`` / ``BAND_CLOSED_PCT`` of it. A
+real price more than ``SNAP_PCT`` away is jumped to, and order-book pressure
+can only lean the target by ``MID_NUDGE_MAX_BP``.
 """
 
 import asyncio
@@ -32,6 +33,7 @@ import os
 import random
 import time
 import traceback
+from collections import deque
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -46,14 +48,22 @@ FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 _official: Dict[str, float] = {}          # last real price
 _official_info: Dict[str, Dict[str, str]] = {}   # source, quote time, fetched time
 _synth:    Dict[str, float] = {}          # displayed price (moves between quotes)
+_prev_close: Dict[str, float] = {}        # previous session's close, for the day's change
+_history: Dict[str, deque] = {}         # recent displayed prices (ts, price), oldest first
+_last_history: Dict[str, float] = {}
 _mid_hint: Dict[str, float] = {}          # order-book mid from the market maker
 _started = False
 
 # ── Tunables ───────────────────────────────────────────────────────────────────
 PERIOD_FINNHUB   = 20     # seconds between real quotes per symbol, with a key
 PERIOD_YAHOO     = 180    # without one (Yahoo throttles cloud servers hard)
-ALPHA            = 0.35   # pull toward the real price per synthetic tick
-NOISE_BP         = 1.0    # random noise per tick, in basis points (market open only)
+PULL_OPEN        = 0.08   # share of the gap to the real price closed per tick, US market open
+PULL_CLOSED      = 0.02   # ... and while it's closed (a looser walk around the last close)
+NOISE_BP         = 4.0    # random move per tick, in basis points (one standard deviation)
+BAND_OPEN_BP     = 40     # the displayed price stays this close to the real one while open
+BAND_CLOSED_PCT  = 1.5    # ... and this close while the US market is closed
+HISTORY_EVERY_SEC = 5     # one point of price history per symbol at most this often
+HISTORY_POINTS   = 240    # 20 minutes of it, for the lobby's mini charts
 MAX_TICK_MOVE_BP = 15     # cap on one tick's move, except a snap
 SNAP_PCT         = 1.0    # a real price this far from the displayed one is jumped to
 MID_NUDGE_MAX_BP = 15     # how far order-book pressure can lean the price off the real one
@@ -120,6 +130,8 @@ async def _fetch_finnhub(client: httpx.AsyncClient, symbol: str) -> Optional[Tup
     if not _good(data.get("c")):
         log.warning("[QUOTE] %s Finnhub returned no price", symbol)
         return None
+    if _good(data.get("pc")):
+        _prev_close[symbol.upper()] = float(data["pc"])
     return float(data["c"]), int(data.get("t") or time.time())
 
 
@@ -266,8 +278,9 @@ _fast_tick_sec: float = 1.5
 
 
 def _synth_step(sym: str) -> None:
-    """Move the displayed price one tick: toward the real price (leaned on a
-    little by the order book), plus a little noise while the market's open."""
+    """Move the displayed price one tick: part of the way back toward the real
+    price (leaned on a little by the order book) plus a random move, kept
+    within a band of the real price."""
     now = time.time()
     if now - _last_synth_step.get(sym, 0.0) < _fast_tick_sec:
         return
@@ -290,11 +303,32 @@ def _synth_step(sym: str) -> None:
         _synth[sym] = target
         return
 
+    is_open = us_market_open()
     max_move = shown * MAX_TICK_MOVE_BP / 10_000
-    step = max(-max_move, min(max_move, ALPHA * (target - shown)))
-    noise = shown * (NOISE_BP / 10_000) * (random.random() - 0.5) * 2 if us_market_open() else 0.0
-    if shown + step + noise > 0:
-        _synth[sym] = shown + step + noise
+    pull = PULL_OPEN if is_open else PULL_CLOSED
+    move = pull * (target - shown) + shown * (NOISE_BP / 10_000) * random.gauss(0.0, 1.0)
+    new = shown + max(-max_move, min(max_move, move))
+    band = real * (BAND_OPEN_BP / 10_000 if is_open else BAND_CLOSED_PCT / 100)
+    lo, hi = target - band, target + band
+    if new > 0:
+        _synth[sym] = max(lo, min(hi, new))
+    _record_history(sym, now)
+
+
+def _record_history(sym: str, now: float) -> None:
+    if now - _last_history.get(sym, 0.0) < HISTORY_EVERY_SEC or sym not in _synth:
+        return
+    _last_history[sym] = now
+    _history.setdefault(sym, deque(maxlen=HISTORY_POINTS)).append((now, round(_synth[sym], 4)))
+
+
+def history(sym: str) -> List[Tuple[float, float]]:
+    """Recent displayed prices for ``sym``, oldest first."""
+    return list(_history.get(sym.upper(), ()))
+
+
+def prev_close(sym: str) -> Optional[float]:
+    return _prev_close.get(sym.upper())
 
 
 async def _refresh(sym: str) -> None:

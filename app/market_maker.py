@@ -392,8 +392,11 @@ def _check_pending_sweeps(symbol: str, book, mid: float) -> List[dict]:
 # ── Quote center ──────────────────────────────────────────────────────────────
 
 def _fair_value(symbol: str) -> Optional[float]:
-    """Real API quote when available, synthetic/seed price otherwise."""
-    return get_official_price(symbol) or get_ref_price(symbol)
+    """The engine's live reference price: the real quote plus its bounded
+    walk (market_data keeps it within a band of the real price), so the book
+    keeps moving between quotes and while the US market is closed. The bare
+    real quote only if there's no reference price yet."""
+    return get_ref_price(symbol) or get_official_price(symbol)
 
 
 def _update_center(symbol: str) -> Optional[float]:

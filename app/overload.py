@@ -43,7 +43,8 @@ LAG_TICK = 0.1
 
 # A poll: a GET the page repeats on a timer. Game tables end in /state.
 POLL_SUFFIXES = ("/state",)
-POLL_PREFIXES = ("/book/", "/trades", "/news", "/orders", "/positions", "/leaderboard", "/ticker")
+POLL_PREFIXES = ("/book/", "/trades", "/news", "/orders", "/positions", "/leaderboard", "/ticker",
+                 "/api/market/live")
 NEVER_SHED = ("/admin/load", "/static/", "/healthz")
 
 

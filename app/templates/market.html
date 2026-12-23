@@ -49,14 +49,17 @@
             </div>
         </div>
 
+        <div class="mkt-tape" aria-hidden="true"><div class="mkt-tape-track" id="mktTape"></div></div>
+
         <input type="search" id="mktSearch" class="mkt-search" placeholder="Search markets"
                aria-label="Search markets" autocomplete="off" spellcheck="false">
 
-        <div class="mkt-list" id="stockGrid" role="list">
-            <div class="mkt-head" aria-hidden="true">
-                <span>Market</span><span>Bid</span><span>Ask</span><span>Price</span>
-            </div>
-            <!-- rows inserted by market.js -->
+        <div class="mkt-layout">
+            <div class="mkt-grid" id="stockGrid"></div>
+            <aside class="mkt-feed" aria-label="Live trades">
+                <div class="mkt-feed-head"><span class="mkt-pulse"></span>Live trades</div>
+                <ol class="mkt-feed-list" id="mktFeed"><li class="mkt-feed-empty">Waiting for the next trade…</li></ol>
+            </aside>
         </div>
         <p class="mkt-none hidden" id="mktNone">No markets match.</p>
     </div>
@@ -68,7 +71,7 @@
         window.MARKET_GAMES = {{ market_games_json | safe }};
     </script>
     <script src="/static/poll.js?v=1"></script>
-    <script src="/static/market.js?v=20261223"></script>
+    <script src="/static/market.js?v=20261224"></script>
   <script src="/static/tutorial.js"></script>
   <script>
     AlphaTutorial.init({

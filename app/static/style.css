@@ -493,11 +493,55 @@ body {
   background: var(--green);
 }
 
-/* Market Simulation lobby: a search box over a plain watchlist. */
+/* Market Simulation lobby: a scrolling tape, live cards with mini charts,
+   and a feed of trades as they happen. */
+.mkt-tape {
+  position: relative;
+  overflow: hidden;
+  margin: 0 0 16px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  mask-image: linear-gradient(90deg, transparent, #000 6%, #000 94%, transparent);
+}
+
+.mkt-tape-track {
+  display: inline-flex;
+  white-space: nowrap;
+  padding: 9px 0;
+  animation: mkt-tape 40s linear infinite;
+}
+
+.mkt-tape:hover .mkt-tape-track {
+  animation-play-state: paused;
+}
+
+.mkt-tape-item {
+  padding: 0 22px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.mkt-tape-item b {
+  color: var(--text);
+  font-family: inherit;
+  margin-right: 6px;
+}
+
+.mkt-tape-item .up { color: var(--green); }
+.mkt-tape-item .down { color: var(--red); }
+
+@keyframes mkt-tape {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+
 .mkt-search {
   width: 100%;
   box-sizing: border-box;
-  margin: 0 0 14px;
+  margin: 0 0 16px;
   padding: 11px 14px;
   font: inherit;
   font-size: 14px;
@@ -511,59 +555,57 @@ body {
   border-color: var(--brand);
 }
 
-.mkt-list {
-  border: 1px solid var(--border);
-  background: var(--panel);
-}
-
-.mkt-head,
-.mkt-row {
+.mkt-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 96px 96px 120px;
-  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 280px;
   gap: 16px;
-  padding: 0 18px;
+  align-items: start;
 }
 
-.mkt-head {
-  height: 36px;
-  font-size: 11px;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  color: var(--muted);
-  border-bottom: 1px solid var(--border);
+.mkt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
 }
 
-.mkt-head span:not(:first-child),
-.mkt-row .mkt-num {
-  text-align: right;
-}
-
-.mkt-row {
-  height: 56px;
+.mkt-card {
+  --tone: var(--muted);
+  display: flex;
+  flex-direction: column;
+  padding: 16px 16px 12px;
   color: inherit;
   text-decoration: none;
-  border-top: 1px solid var(--border);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  transition: transform .15s ease, border-color .15s ease, background .15s ease;
 }
 
-.mkt-head + .mkt-row {
-  border-top: 0;
-}
+.mkt-card.is-up { --tone: var(--green); }
+.mkt-card.is-down { --tone: var(--red); }
 
-.mkt-row:hover,
-.mkt-row:focus-visible {
+.mkt-card:hover,
+.mkt-card:focus-visible {
+  transform: translateY(-2px);
+  border-color: var(--tone);
   background: var(--raised);
   outline: none;
 }
 
-.mkt-row.hidden {
+.mkt-card.hidden {
   display: none;
 }
 
-.mkt-id {
+.mkt-card-top {
   display: flex;
+  justify-content: space-between;
   align-items: baseline;
   gap: 10px;
+}
+
+.mkt-card-id {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -573,25 +615,190 @@ body {
 }
 
 .mkt-name {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.mkt-num {
+.mkt-chg {
+  flex: none;
+  padding: 2px 7px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-size: 13.5px;
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+}
+
+.mkt-card-price {
+  align-self: flex-start;
+  margin: 8px 0 6px;
+  padding: 0 4px;
+  margin-left: -4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.01em;
+}
+
+.mkt-card-price.flash-up { animation: mkt-flash-up .9s ease-out; }
+.mkt-card-price.flash-down { animation: mkt-flash-down .9s ease-out; }
+
+@keyframes mkt-flash-up {
+  0% { background: color-mix(in srgb, var(--green) 35%, transparent); color: var(--green); }
+  100% { background: transparent; }
+}
+
+@keyframes mkt-flash-down {
+  0% { background: color-mix(in srgb, var(--red) 35%, transparent); color: var(--red); }
+  100% { background: transparent; }
+}
+
+.mkt-spark {
+  display: block;
+  width: 100%;
+  height: 70px;
+  color: var(--tone);
+  overflow: visible;
+}
+
+.mkt-spark-line {
+  stroke: currentColor;
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+}
+
+.mkt-spark-dot {
+  fill: currentColor;
+  animation: mkt-dot 1.6s ease-in-out infinite;
+}
+
+@keyframes mkt-dot {
+  50% { opacity: .35; }
+}
+
+.mkt-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 10px;
+  font-size: 12px;
   color: var(--muted);
 }
 
-.mkt-row .mkt-price {
-  font-size: 15px;
-  font-weight: 600;
+.mkt-quote b {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 500;
   color: var(--text);
-  transition: color .5s ease;
+}
+
+.mkt-go {
+  margin-left: auto;
+  color: var(--brand);
+  font-weight: 600;
+  opacity: 0;
+  transform: translateX(-4px);
+  transition: opacity .15s ease, transform .15s ease;
+}
+
+.mkt-card:hover .mkt-go,
+.mkt-card:focus-visible .mkt-go {
+  opacity: 1;
+  transform: none;
+}
+
+.mkt-feed {
+  position: sticky;
+  top: 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.mkt-feed-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  font-size: 12px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.mkt-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  animation: mkt-pulse 1.8s ease-out infinite;
+}
+
+@keyframes mkt-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 60%, transparent); }
+  100% { box-shadow: 0 0 0 8px transparent; }
+}
+
+.mkt-feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+
+.mkt-feed-empty {
+  padding: 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.mkt-trade {
+  display: grid;
+  grid-template-columns: 32px 50px 1fr auto;
+  align-items: baseline;
+  gap: 6px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mkt-trade.is-new {
+  animation: mkt-trade-in .6s ease-out;
+}
+
+@keyframes mkt-trade-in {
+  0% { opacity: 0; transform: translateY(-6px); background: var(--brand-wash); }
+  100% { opacity: 1; transform: none; background: transparent; }
+}
+
+.mkt-trade-side {
+  font-weight: 600;
+}
+
+.mkt-trade.buy .mkt-trade-side { color: var(--green); }
+.mkt-trade.sell .mkt-trade-side { color: var(--red); }
+
+.mkt-trade-sym {
+  font-weight: 700;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.mkt-trade-sym:hover {
+  color: var(--brand);
+}
+
+.mkt-trade-qty {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+}
+
+.mkt-trade time {
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .mkt-none {
@@ -600,17 +807,24 @@ body {
   font-size: 14px;
 }
 
-@media (max-width: 560px) {
-  .mkt-head,
-  .mkt-row {
-    grid-template-columns: minmax(0, 1fr) 110px;
+@media (max-width: 900px) {
+  .mkt-layout {
+    grid-template-columns: 1fr;
   }
 
-  .mkt-head span:nth-child(2),
-  .mkt-head span:nth-child(3),
-  .mkt-row .mkt-bid,
-  .mkt-row .mkt-ask {
-    display: none;
+  .mkt-feed {
+    position: static;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mkt-tape-track,
+  .mkt-spark-dot,
+  .mkt-pulse,
+  .mkt-card-price.flash-up,
+  .mkt-card-price.flash-down,
+  .mkt-trade.is-new {
+    animation: none;
   }
 }
 

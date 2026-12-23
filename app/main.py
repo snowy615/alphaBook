@@ -713,6 +713,40 @@ def get_reference(symbol: str):
     return PriceOut(symbol=symbol, price=get_ref_price(symbol))
 
 
+@app.get("/api/market/live")
+async def market_live(symbols: str = "", history: int = 0):
+    """Everything the Market Simulation lobby animates, in one poll and all
+    from memory: each market's live price, best bid/ask, previous close and
+    (with ``history=1``) its last 20 minutes, plus the latest trades across
+    every market. Polling it also drives the price engine and the market
+    maker, the way /book does, so prices move while anyone is watching."""
+    from app import market_data
+    wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()][:40]
+    out, trades = {}, []
+    for sym in wanted:
+        if not _known_book(sym):
+            continue
+        market_data_refresh(sym)
+        await market_maker.request_tick(sym)
+        snap = books[sym].snapshot(depth=1)
+        bid = float(snap["bids"][0]["px"]) if snap.get("bids") else None
+        ask = float(snap["asks"][0]["px"]) if snap.get("asks") else None
+        ref = get_ref_price(sym)
+        row = {
+            "bid": bid, "ask": ask,
+            "price": (bid + ask) / 2 if bid is not None and ask is not None else ref,
+            "prev_close": market_data.prev_close(sym),
+        }
+        if history:
+            row["history"] = [round(p, 4) for _, p in market_data.history(sym)]
+        out[sym] = row
+        for t in trade_tape.get_tape(sym, 8):
+            trades.append({"symbol": sym, "ts": t["ts"], "price": t["price"], "qty": t["qty"],
+                           "side": t.get("side")})
+    trades.sort(key=lambda t: t["ts"], reverse=True)
+    return {"markets": out, "trades": trades[:14], "market_open": market_data.us_market_open()}
+
+
 @app.get("/api/market/quotes")
 def market_quotes():
     """Where each stock's price comes from, for the Market Simulation page:
