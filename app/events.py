@@ -316,6 +316,12 @@ async def delete_event(event_id: str, admin: User = Depends(require_admin)):
 
 # ── Sign-up ──────────────────────────────────────────────────────────────────
 
+def _places_changed() -> None:
+    """A sign-up changed: the apply page's cached Fast-Track count is stale."""
+    from app import applications
+    applications.forget_fast_track_count()
+
+
 def _signup_ref(event_id: str, user_id: str):
     return db_module.db.collection(SIGNUPS).document(f"{event_id}_{user_id}")
 
@@ -353,6 +359,7 @@ async def sign_up(event_id: str, user: User = Depends(current_user)):
         "status": status,
         "created_at": _now(),
     })
+    _places_changed()
     return {"ok": True, "status": status}
 
 
@@ -394,6 +401,7 @@ async def cancel_signup(event_id: str, user: User = Depends(current_user)):
     if not (await ref.get()).exists:
         raise HTTPException(404, "You're not signed up for this event")
     await ref.delete()
+    _places_changed()
     return {"ok": True}
 
 
@@ -439,4 +447,5 @@ async def decide_signup(event_id: str, user_id: str, payload: Decision,
         status = ST_DECLINED
 
     await ref.update({"status": status, "decided_by": reviewer.username, "decided_at": _now()})
+    _places_changed()
     return {"ok": True, "status": status}

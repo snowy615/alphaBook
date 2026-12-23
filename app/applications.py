@@ -759,6 +759,7 @@ async def _load(user_id: str) -> Optional[dict]:
 
 async def _save(user_id: str, application: dict) -> None:
     await db_module.db.collection(COLLECTION).document(user_id).set(application)
+    forget_fast_track_count()     # a ticket may have changed hands
 
 
 async def _save_review(user_id: str, reviewer_id: str, entry: dict) -> None:
@@ -774,8 +775,15 @@ async def _user_data(user_id: str) -> Dict[str, Any]:
     return (doc.to_dict() or {}) if doc.exists else {}
 
 
-_fast_track_seen: Tuple[float, int] = (0.0, 0)
+_fast_track_seen: Optional[Tuple[float, int]] = None   # (when, count); None = not counted yet
 FAST_TRACK_COUNT_SECONDS = 60.0
+
+
+def forget_fast_track_count() -> None:
+    """Drop the cached count: called whenever an application or an event
+    sign-up is written, so a place taken or freed shows straight away."""
+    global _fast_track_seen
+    _fast_track_seen = None
 
 
 async def _fast_track_count() -> int:
@@ -786,7 +794,7 @@ async def _fast_track_count() -> int:
     page (polled every few seconds), so it's kept a minute rather than
     rescanning every application and sign-up on each poll."""
     global _fast_track_seen
-    if time.monotonic() - _fast_track_seen[0] < FAST_TRACK_COUNT_SECONDS:
+    if _fast_track_seen and time.monotonic() - _fast_track_seen[0] < FAST_TRACK_COUNT_SECONDS:
         return _fast_track_seen[1]
     count = len(await outreach.fast_track_holders())
     _fast_track_seen = (time.monotonic(), count)
