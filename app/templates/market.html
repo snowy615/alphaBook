@@ -41,44 +41,24 @@
     </div>
 
     <div class="container">
-        <div class="market-page-header">
-            <div>
-                <h2>Market Simulation</h2>
-                <p>Live order books anchored to real prices. Pick a name to trade.</p>
-                <p class="market-source" id="marketSource"></p>
-            </div>
+        <div class="market-page-header mkt-header">
+            <h2>Market Simulation</h2>
             <div class="market-status">
                 <span class="market-dot" id="marketDot"></span>
                 <span id="marketStatus">connecting</span>
             </div>
         </div>
-        <div class="market-note" style="margin-bottom: 18px;">
-            <div>
-                <h3>New to the order book?</h3>
-                <p>Level 1 · Easy is a paced, guided first trade on this exact interface — every button and
-                    metric explained in place, one step at a time, before you jump into a live room.</p>
-            </div>
-            <div class="market-note-links">
-                <a href="/trade/{{ symbols[0] if symbols else 'AAPL' }}?tutorial=1" class="btn primary">🎓 Start Tutorial · Level 1 (Easy)</a>
-            </div>
-        </div>
 
-        <div class="stock-grid" id="stockGrid">
-            <!-- Stock cards will be inserted here by JavaScript -->
-        </div>
+        <input type="search" id="mktSearch" class="mkt-search" placeholder="Search markets"
+               aria-label="Search markets" autocomplete="off" spellcheck="false">
 
-        <div class="market-note">
-            <div>
-                <h3>Every book stays two-sided</h3>
-                <p>A market-maker bot quotes both sides of every name, so you can trade any market on your
-                    own or against a full room. Fills follow strict price and time priority, the same way an
-                    exchange matches them.</p>
+        <div class="mkt-list" id="stockGrid" role="list">
+            <div class="mkt-head" aria-hidden="true">
+                <span>Market</span><span>Bid</span><span>Ask</span><span>Price</span>
             </div>
-            <div class="market-note-links">
-                <a href="/market-sim-py" class="btn">Trade it with a bot instead</a>
-                <a href="/about" class="btn ghost">How the engine works</a>
-            </div>
+            <!-- rows inserted by market.js -->
         </div>
+        <p class="mkt-none hidden" id="mktNone">No markets match.</p>
     </div>
 
     <div class="footer"></div>
@@ -88,7 +68,7 @@
         window.MARKET_GAMES = {{ market_games_json | safe }};
     </script>
     <script src="/static/poll.js?v=1"></script>
-    <script src="/static/market.js?v=20261206"></script>
+    <script src="/static/market.js?v=20261223"></script>
   <script src="/static/tutorial.js"></script>
   <script>
     AlphaTutorial.init({

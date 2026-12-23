@@ -41,61 +41,59 @@
         return cleaned && cleaned.toUpperCase() !== game.symbol.toUpperCase() ? cleaned : "";
     }
 
+    // One plain row per market: name on the left, bid, ask and price on the
+    // right. The whole row is a link into the trading screen.
     function buildStockCards() {
-        const grid = $("#stockGrid");
-        if (!grid) return;
-        grid.innerHTML = "";
+        const list = $("#stockGrid");
+        if (!list) return;
+        list.querySelectorAll(".mkt-row").forEach((r) => r.remove());
 
         GAMES.forEach(game => {
             const sym = game.symbol;
-            const card = document.createElement("div");
-            card.className = "stock-card";
-            card.setAttribute("role", "link");
-            card.setAttribute("tabindex", "0");
+            const name = subtitleFor(game);
+            const row = document.createElement("a");
+            row.className = "mkt-row";
+            row.href = `/trade/${encodeURIComponent(sym)}`;
+            row.setAttribute("role", "listitem");
+            row.dataset.q = `${sym} ${name}`.toLowerCase();
+            row.innerHTML = `
+              <span class="mkt-id">
+                <span class="mkt-sym">${esc(sym)}</span>
+                <span class="mkt-name">${esc(name)}</span>
+              </span>
+              <span class="mkt-num mkt-bid" id="bid-${esc(sym)}">—</span>
+              <span class="mkt-num mkt-ask" id="ask-${esc(sym)}">—</span>
+              <span class="mkt-num mkt-price" id="price-${esc(sym)}">—</span>`;
+            list.appendChild(row);
+        });
+    }
 
-            // Everything a trader glances at before clicking in: where it is,
-            // what it costs to cross, and how deep the top of book is.
-            card.innerHTML = `
-              <div class="stock-head">
-                <span class="stock-sym">${esc(sym)}</span>
-                <span class="stock-name">${esc(subtitleFor(game))}</span>
-              </div>
-              <div class="stock-price" id="price-${esc(sym)}">—</div>
-              <div class="stock-real" id="real-${esc(sym)}"></div>
-              <div class="stock-book">
-                <div class="stock-quote bid">
-                  <span class="stock-lbl">Bid</span>
-                  <span class="stock-val" id="bid-${esc(sym)}">—</span>
-                  <span class="stock-qty" id="bq-${esc(sym)}"></span>
-                </div>
-                <div class="stock-quote ask">
-                  <span class="stock-lbl">Ask</span>
-                  <span class="stock-val" id="ask-${esc(sym)}">—</span>
-                  <span class="stock-qty" id="aq-${esc(sym)}"></span>
-                </div>
-                <div class="stock-quote">
-                  <span class="stock-lbl">Spread</span>
-                  <span class="stock-val" id="sp-${esc(sym)}">—</span>
-                  <span class="stock-qty"></span>
-                </div>
-              </div>
-              <div class="stock-depth" title="Top-of-book size, bid against ask">
-                <div class="stock-depth-bar">
-                  <span class="stock-depth-bid" id="db-${esc(sym)}" style="width:50%"></span>
-                  <span class="stock-depth-ask" id="da-${esc(sym)}" style="width:50%"></span>
-                </div>
-                <span class="stock-depth-lbl">Top-of-book size</span>
-              </div>
-              <span class="stock-go">Trade ${esc(sym)}</span>
-            `;
-
-            const go = () => { window.location.href = `/trade/${sym}`; };
-            card.addEventListener("click", go);
-            card.addEventListener("keydown", (e) => {
-                if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); }
+    // Search: filters as you type; Enter opens the first match; "/" jumps here.
+    function initSearch() {
+        const box = $("#mktSearch");
+        const none = $("#mktNone");
+        if (!box) return;
+        const rows = () => [...document.querySelectorAll(".mkt-row")];
+        box.addEventListener("input", () => {
+            const q = box.value.trim().toLowerCase();
+            let shown = 0;
+            rows().forEach((r) => {
+                const hit = !q || r.dataset.q.includes(q);
+                r.classList.toggle("hidden", !hit);
+                if (hit) shown++;
             });
-
-            grid.appendChild(card);
+            none?.classList.toggle("hidden", shown > 0);
+        });
+        box.addEventListener("keydown", (e) => {
+            if (e.key !== "Enter") return;
+            const first = rows().find((r) => !r.classList.contains("hidden"));
+            if (first) window.location.href = first.href;
+        });
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "/" && document.activeElement !== box && !/input|textarea/i.test(document.activeElement?.tagName || "")) {
+                e.preventDefault();
+                box.focus();
+            }
         });
     }
 
@@ -114,7 +112,6 @@
                 if (priceEl) priceEl.textContent = "—";
                 set(`#bid-${sym}`, "—");
                 set(`#ask-${sym}`, "—");
-                set(`#sp-${sym}`, "no book");
                 return false;
             }
 
@@ -134,18 +131,6 @@
 
             set(`#bid-${sym}`, px2(bestBid));
             set(`#ask-${sym}`, px2(bestAsk));
-            set(`#sp-${sym}`, px2(bestAsk - bestBid));
-            set(`#bq-${sym}`, bids[0].qty != null ? `${bids[0].qty}` : "");
-            set(`#aq-${sym}`, asks[0].qty != null ? `${asks[0].qty}` : "");
-
-            const bq = Number(bids[0].qty) || 0;
-            const aq = Number(asks[0].qty) || 0;
-            const total = bq + aq;
-            const bidPct = total ? (bq / total) * 100 : 50;
-            const dbEl = $(`#db-${sym}`);
-            const daEl = $(`#da-${sym}`);
-            if (dbEl) dbEl.style.width = bidPct.toFixed(1) + "%";
-            if (daEl) daEl.style.width = (100 - bidPct).toFixed(1) + "%";
             return true;
         } catch (e) {
             console.error(`Error fetching book for ${sym}:`, e);
@@ -194,47 +179,9 @@
         }
     }
 
-    // Where the prices come from: each card's last real quote and its time,
-    // and a line under the heading for the market as a whole.
-    const SOURCE = { finnhub: "Finnhub", yahoo: "Yahoo Finance", cache: "last saved quote" };
-    const hhmm = (iso) => {
-        const d = new Date(iso);
-        return isNaN(d) ? "" : d.toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
-    };
-    async function updateSources() {
-        let data;
-        try { data = await fetchJSON("/api/market/quotes"); } catch { return; }
-        const quotes = data.quotes || [];
-        quotes.forEach((q) => {
-            const el = $(`#real-${q.symbol}`);
-            if (!el) return;
-            if (q.real_price != null) {
-                el.textContent = `Real: ${money(q.real_price)} · ${hhmm(q.quote_time)}`;
-                el.title = `Last real quote, from ${SOURCE[q.source] || q.source}`;
-                el.classList.remove("is-sim");
-            } else {
-                el.textContent = "Simulated: no real quote yet";
-                el.title = "Live data hasn't come through yet, so this price is simulated";
-                el.classList.add("is-sim");
-            }
-        });
-        const note = $("#marketSource");
-        if (!note) return;
-        const real = quotes.filter((q) => q.real_price != null);
-        const sources = [...new Set(real.map((q) => SOURCE[q.source] || q.source))];
-        if (!real.length) {
-            note.textContent = "Live data unavailable right now, so prices are simulated.";
-        } else if (data.market_open) {
-            note.textContent = `Anchored to real US prices from ${sources.join(" and ")}. The book moves around them with the room's trading.`;
-        } else {
-            note.textContent = `The US market is closed, so prices sit at the last real price from ${sources.join(" and ")}.`;
-        }
-    }
-
     buildStockCards();
+    initSearch();
     initAuthUI();
     updatePrices();
-    updateSources();
     pollEvery(updatePrices, 3000, { hiddenMs: 30000 });
-    pollEvery(updateSources, 20000, { hiddenMs: 60000 });
 })();

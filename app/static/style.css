@@ -493,186 +493,125 @@ body {
   background: var(--green);
 }
 
-.stock-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
-  gap: 14px;
-}
-
-.stock-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  padding: 18px 20px 16px;
+/* Market Simulation lobby: a search box over a plain watchlist. */
+.mkt-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 14px;
+  padding: 11px 14px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
   background: var(--panel);
   border: 1px solid var(--border);
-  cursor: pointer;
-  transition: background .13s ease, border-color .13s ease;
-}
-
-.stock-card:hover,
-.stock-card:focus-visible {
-  background: var(--raised);
-  border-color: var(--brand);
   outline: none;
 }
 
-.stock-head {
+.mkt-search:focus {
+  border-color: var(--brand);
+}
+
+.mkt-list {
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.mkt-head,
+.mkt-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px 96px 120px;
+  align-items: center;
+  gap: 16px;
+  padding: 0 18px;
+}
+
+.mkt-head {
+  height: 36px;
+  font-size: 11px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.mkt-head span:not(:first-child),
+.mkt-row .mkt-num {
+  text-align: right;
+}
+
+.mkt-row {
+  height: 56px;
+  color: inherit;
+  text-decoration: none;
+  border-top: 1px solid var(--border);
+}
+
+.mkt-head + .mkt-row {
+  border-top: 0;
+}
+
+.mkt-row:hover,
+.mkt-row:focus-visible {
+  background: var(--raised);
+  outline: none;
+}
+
+.mkt-row.hidden {
+  display: none;
+}
+
+.mkt-id {
   display: flex;
   align-items: baseline;
   gap: 10px;
-  margin-bottom: 2px;
+  min-width: 0;
 }
 
-.stock-sym {
-  font-size: 15px;
+.mkt-sym {
   font-weight: 700;
-  letter-spacing: .04em;
+  letter-spacing: .02em;
 }
 
-.stock-name {
-  font-size: 11.5px;
+.mkt-name {
+  font-size: 13px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.stock-price {
+.mkt-num {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 27px;
-  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -.01em;
-  margin: 4px 0 4px;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.mkt-row .mkt-price {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
   transition: color .5s ease;
 }
 
-.stock-book {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  border-top: 1px solid var(--border);
-}
-
-.stock-quote {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 11px 0 2px;
-}
-
-.stock-lbl {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: .07em;
+.mkt-none {
+  margin: 14px 2px;
   color: var(--muted);
-}
-
-.stock-val {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 14px;
-  font-variant-numeric: tabular-nums;
 }
 
-.stock-quote.bid .stock-val {
-  color: var(--green);
-}
+@media (max-width: 560px) {
+  .mkt-head,
+  .mkt-row {
+    grid-template-columns: minmax(0, 1fr) 110px;
+  }
 
-.stock-quote.ask .stock-val {
-  color: var(--red);
-}
-
-.stock-qty {
-  font-size: 10px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  min-height: 13px;
-}
-
-/* Which side of the top of book is thicker, from the sizes already fetched. */
-.stock-depth {
-  margin-top: 14px;
-}
-
-.stock-depth-bar {
-  display: flex;
-  height: 4px;
-  overflow: hidden;
-  background: var(--border);
-}
-
-.stock-depth-bid,
-.stock-depth-ask {
-  display: block;
-  height: 100%;
-  transition: width .4s ease;
-}
-
-.stock-depth-bid {
-  background: var(--green);
-}
-
-.stock-depth-ask {
-  background: var(--red);
-}
-
-.stock-depth-lbl {
-  display: block;
-  margin-top: 6px;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: .07em;
-  color: var(--muted);
-}
-
-/* Closing band: what a newcomer needs to know before clicking into a book. */
-.market-note {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 32px;
-  flex-wrap: wrap;
-  margin: 32px 0 40px;
-  padding: 22px 24px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-}
-
-.market-note h3 {
-  margin: 0 0 6px;
-  font-size: 14.5px;
-  font-weight: 650;
-}
-
-.market-note p {
-  margin: 0;
-  max-width: 74ch;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--muted);
-}
-
-.market-note-links {
-  display: flex;
-  gap: 10px;
-  flex-shrink: 0;
-}
-
-.stock-go {
-  position: absolute;
-  top: 18px;
-  right: 20px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: .03em;
-  color: var(--brand);
-  opacity: 0;
-  transition: opacity .13s ease;
-}
-
-.stock-card:hover .stock-go,
-.stock-card:focus-visible .stock-go {
-  opacity: 1;
+  .mkt-head span:nth-child(2),
+  .mkt-head span:nth-child(3),
+  .mkt-row .mkt-bid,
+  .mkt-row .mkt-ask {
+    display: none;
+  }
 }
 
 @media (max-width: 1180px) {
@@ -724,11 +663,6 @@ body {
     gap: 6px;
   }
 
-  .market-note {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 18px;
-  }
 }
 
 /* Trading Page Layout */
@@ -9091,14 +9025,6 @@ body.tut-locked {
   background: var(--panel-2); font-size: 13px; border-radius: 0 6px 6px 0;
 }
 
-/* Market Simulation: where the prices come from */
-.stock-real {
-  font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
-  margin: 0 0 14px; min-height: 1.3em;
-}
-.stock-real.is-sim { color: var(--amber, #d29922); }
-.market-source { font-size: 13px; color: var(--muted); margin: 6px 0 0; }
-
 .lbx-strategy { font-size: 12.5px; line-height: 1.5; color: var(--muted); }
 .lbx-strategy strong { color: var(--text); }
 .lbx-skill { font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -9269,3 +9195,18 @@ body.tut-locked {
 /* Lone Bid: the short rules */
 .lbd-rule-steps { margin: 0; padding-left: 20px; line-height: 1.6; }
 .lbd-rule-steps li + li { margin-top: 4px; }
+
+/* Market Simulation lobby header: title left, live status right, one line
+   at every width (comes last so the shared header rules don't stack it). */
+.market-page-header.mkt-header {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.market-page-header.mkt-header h2 {
+  margin: 0;
+}
+
