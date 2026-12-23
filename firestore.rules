@@ -1,0 +1,12 @@
+rules_version = '2';
+
+// Deny-all: browsers never read or write Firestore directly. Every read and
+// write goes through the server (Cloud Run), which uses the Admin SDK and
+// isn't subject to these rules. Matches the deployed ruleset.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

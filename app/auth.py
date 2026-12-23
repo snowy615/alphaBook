@@ -277,7 +277,9 @@ async def application_using_email(email: str, exclude_uid: Optional[str] = None)
         return None
     for v in {email, email.lower()}:
         for d in await db_module.db.collection("applications").where("oxford_email", "==", v).get():
-            if d.id != exclude_uid:
+            # An address nobody has proven (the code was never entered) holds
+            # nothing: otherwise typing a classmate's email would lock them out.
+            if d.id != exclude_uid and (d.to_dict() or {}).get("oxford_email_verified") is not False:
                 return d.id
     return None
 
@@ -476,13 +478,14 @@ async def resolve_username(request: Request, username: str = Form(...), password
     no email and a wrong password all get the same answer.
     """
     who = _client_ip(request)
-    await _throttle("username_login", who, per_person=10, overall=300)
-    q = db_module.db.collection("users").where("username", "==", username).limit(1)
-    docs = await q.get()
-    email = (docs[0].to_dict() or {}).get("email") if docs else None
-    if not email or not await _firebase_password_ok(email, password):
-        await _record_failure("username_login", who)
-        return JSONResponse({"status": "error", "message": "Invalid credentials"}, status_code=404)
+    async with _limit_lock("username_login"):
+        await _throttle("username_login", who, per_person=10, overall=300)
+        q = db_module.db.collection("users").where("username", "==", username).limit(1)
+        docs = await q.get()
+        email = (docs[0].to_dict() or {}).get("email") if docs else None
+        if not email or not await _firebase_password_ok(email, password):
+            await _record_failure("username_login", who)
+            return JSONResponse({"status": "error", "message": "Invalid credentials"}, status_code=404)
     return JSONResponse({"status": "ok", "email": email})
 
 
@@ -692,15 +695,16 @@ def _client_ip(request: Request) -> str:
 async def _within_limit(doc_id: str, window: dt.timedelta, limit: int, min_gap: Optional[dt.timedelta] = None) -> bool:
     """Record one use against ``doc_id`` if it's under ``limit`` uses in the
     last ``window`` (and at least ``min_gap`` after the previous one)."""
-    ref = db_module.db.collection(LOGIN_LINK_REQUESTS).document(doc_id)
-    doc = await ref.get()
-    now = _now()
-    times = [t for t in ((doc.to_dict() or {}).get("times") or []) if _as_utc(t) and now - _as_utc(t) < window] \
-        if doc.exists else []
-    if len(times) >= limit or (min_gap and times and now - max(_as_utc(t) for t in times) < min_gap):
-        return False
-    await ref.set({"times": times + [now]})
-    return True
+    async with _limit_lock("link_" + doc_id):
+        ref = db_module.db.collection(LOGIN_LINK_REQUESTS).document(doc_id)
+        doc = await ref.get()
+        now = _now()
+        times = [t for t in ((doc.to_dict() or {}).get("times") or []) if _as_utc(t) and now - _as_utc(t) < window] \
+            if doc.exists else []
+        if len(times) >= limit or (min_gap and times and now - max(_as_utc(t) for t in times) < min_gap):
+            return False
+        await ref.set({"times": times + [now], "expire_at": now + window})   # expire_at: Firestore TTL
+        return True
 
 
 # ── Shared passwords: throttled ─────────────────────────────────────────────
@@ -711,6 +715,19 @@ async def _within_limit(doc_id: str, window: dt.timedelta, limit: int, min_gap: 
 # are used: past either limit, every guess is refused until the window passes.
 PASSWORD_ATTEMPTS = "password_attempts"
 PASSWORD_WINDOW = dt.timedelta(minutes=15)
+
+
+# Counting is check-then-write, so parallel requests could all read "under
+# the limit" before any is counted. One process serves the site (Cloud Run
+# max-instances 1), so a lock per kind of check makes every guess count.
+_limit_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _limit_lock(key: str) -> asyncio.Lock:
+    if len(_limit_locks) > 5000:
+        for k in [k for k, lock in _limit_locks.items() if not lock.locked()]:
+            del _limit_locks[k]
+    return _limit_locks.setdefault(key, asyncio.Lock())
 
 
 async def _recent_failures(doc_id: str) -> List[dt.datetime]:
@@ -735,7 +752,8 @@ async def _throttle(kind: str, who: str, *, per_person: int = 5, overall: int = 
 async def _record_failure(kind: str, who: str) -> None:
     for key, _ in _attempt_keys(kind, who, 0, 0):
         recent = await _recent_failures(key)
-        await db_module.db.collection(PASSWORD_ATTEMPTS).document(key).set({"times": recent + [_now()]})
+        await db_module.db.collection(PASSWORD_ATTEMPTS).document(key).set(
+            {"times": recent + [_now()], "expire_at": _now() + PASSWORD_WINDOW})   # expire_at: Firestore TTL
 
 
 async def check_password(kind: str, who: str, given: Optional[str], expected: str, *,
@@ -744,11 +762,12 @@ async def check_password(kind: str, who: str, given: Optional[str], expected: st
     constant time. Raises 429 once there have been too many wrong guesses
     from ``who`` or from everyone for this ``kind``; an unset password
     never matches."""
-    await _throttle(kind, who, per_person=per_person, overall=overall)
-    if expected and hmac.compare_digest((given or "").strip().encode(), expected.encode()):
-        return True
-    await _record_failure(kind, who)
-    return False
+    async with _limit_lock(kind):
+        await _throttle(kind, who, per_person=per_person, overall=overall)
+        if expected and hmac.compare_digest((given or "").strip().encode(), expected.encode()):
+            return True
+        await _record_failure(kind, who)
+        return False
 
 
 @router.post("/auth/email-link", include_in_schema=False)
@@ -814,6 +833,9 @@ async def _store_link(uid: str, address: str, nxt: str, ttl: dt.timedelta, via: 
     await db_module.db.collection(LOGIN_LINKS).document(_hash(token)).set({
         "uid": uid, "email": (address or "").lower(), "via": via, "next": safe_next(nxt),
         "created_at": _now(), "expires_at": _now() + ttl, "used_at": None,
+        # Firestore TTL deletes the record (and the email in it) once it can't
+        # even be renewed any more.
+        "delete_at": _now() + RENEWABLE_FOR,
     })
     return f"{BASE_URL}/auth/email-link?t={token}"
 

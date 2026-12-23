@@ -1,5 +1,5 @@
 from __future__ import annotations
-import io, time, datetime as dt
+import asyncio, io, time, datetime as dt
 from typing import Any, Dict, List, Optional
 from decimal import Decimal
 
@@ -28,6 +28,37 @@ async def me(user: User = Depends(current_user)):
     return {"id": str(user.id), "username": name or f"user-{user.id}"}
 
 
+
+# ── A user's trades, briefly cached ───────────────────────────────────────────
+# /me/summary and /me/pnl are polled every few seconds and both need the
+# whole trade history. It's read once and reused until a trade is written
+# (trades_changed, called wherever trades are saved) or TRADES_CACHE_SECONDS
+# pass, so an open profile tab costs one query per change, not per poll.
+TRADES_CACHE_SECONDS = 30.0
+_trades_version = 0
+_trades_cache: Dict[str, tuple] = {}
+
+
+def trades_changed() -> None:
+    global _trades_version
+    _trades_version += 1
+
+
+async def _my_trades(uid: str) -> List[DBTrade]:
+    from google.cloud.firestore import FieldFilter, Or
+    hit = _trades_cache.get(uid)
+    if hit and hit[0] == _trades_version and time.monotonic() - hit[1] < TRADES_CACHE_SECONDS:
+        return hit[2]
+    version = _trades_version
+    q = db_module.db.collection("trades").where(filter=Or(filters=[
+        FieldFilter("buyer_id", "==", uid), FieldFilter("seller_id", "==", uid)])).order_by("created_at")
+    trades = [DBTrade(id=d.id, **d.to_dict()) for d in await q.get()]
+    if len(_trades_cache) > 2000:
+        _trades_cache.clear()
+    _trades_cache[uid] = (version, time.monotonic(), trades)
+    return trades
+
+
 @router.get("/me/summary")
 async def me_summary(
         user: User = Depends(current_user)
@@ -38,20 +69,7 @@ async def me_summary(
     # Fetch all trades for this user
     uid = str(user.id)
     
-    # Firestore query
-    # Need OR query for buyer_id == uid OR seller_id == uid
-    # Firestore supports Filter since recent versions
-    from google.cloud.firestore import FieldFilter, Or
-
-    trades_ref = db_module.db.collection("trades")
-    # Filter(FieldPath("param"), "==", value)
-    filter_buy = FieldFilter("buyer_id", "==", uid)
-    filter_sell = FieldFilter("seller_id", "==", uid)
-    
-    q = trades_ref.where(filter=Or(filters=[filter_buy, filter_sell])).order_by("created_at")
-    docs = await q.get()
-    
-    trades = [DBTrade(id=d.id, **d.to_dict()) for d in docs]
+    trades = await _my_trades(uid)
 
     # Build positions from trades
     positions = {}
@@ -181,19 +199,11 @@ async def me_pnl(
         user: User = Depends(current_user)
 ):
     """Return a time series for the P&L chart."""
-    from google.cloud.firestore import FieldFilter, Or
     
     pts: List[Dict[str, float]] = []
     uid = str(user.id)
 
-    trades_ref = db_module.db.collection("trades")
-    filter_buy = FieldFilter("buyer_id", "==", uid)
-    filter_sell = FieldFilter("seller_id", "==", uid)
-    
-    q = trades_ref.where(filter=Or(filters=[filter_buy, filter_sell])).order_by("created_at")
-    docs = await q.get()
-    
-    trades = [DBTrade(id=d.id, **d.to_dict()) for d in docs]
+    trades = await _my_trades(uid)
 
     # Track positions to calculate realized P&L over time
     positions: Dict[str, Dict[str, Decimal]] = {}
@@ -627,21 +637,22 @@ async def upload_my_cv(
     # Sanitise track for use as a path segment
     track_folder = track_raw.replace(" ", "_") if track_raw else "General"
 
-    # Delete old blob if it exists at a different path
+    # The new CV is saved first and the old one removed only after, so a
+    # failed upload never leaves someone with no CV. Storage calls run off
+    # the event loop: a 10 MB upload mustn't stall every other request.
     old_blob_name = profile.get("cv_blob_path")
-    if old_blob_name:
-        try:
-            bucket.blob(old_blob_name).delete()
-        except Exception:
-            pass
-
     blob_name = f"cvs/{grad_year}/{track_folder}/{user.id}.pdf"
     blob = bucket.blob(blob_name)
-    blob.upload_from_string(content, content_type="application/pdf")
+    await asyncio.to_thread(blob.upload_from_string, content, content_type="application/pdf")
 
     await db_module.db.collection("users").document(str(user.id)).update({
         "cv_blob_path": blob_name,
     })
+    if old_blob_name and old_blob_name != blob_name:
+        try:
+            await asyncio.to_thread(bucket.blob(old_blob_name).delete)
+        except Exception:
+            pass
     return {"ok": True, "blob_path": blob_name}
 
 
@@ -658,7 +669,7 @@ async def delete_my_cv(user: User = Depends(current_user)):
 
     if blob_name:
         try:
-            bucket.blob(blob_name).delete()
+            await asyncio.to_thread(bucket.blob(blob_name).delete)
         except Exception:
             pass
         await db_module.db.collection("users").document(str(user.id)).update({

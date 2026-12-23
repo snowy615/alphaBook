@@ -28,6 +28,8 @@ import datetime as dt
 import logging
 from typing import Any, Dict, List, Optional
 
+from google.cloud.firestore import Increment
+
 from app import db as db_module
 
 log = logging.getLogger("uvicorn.error")
@@ -158,7 +160,7 @@ async def touch_daily(user_id: str) -> Dict[str, Any]:
             "streak_days": streak,
             "streak_best": best,
             "streak_last": today,
-            "xp": xp,
+            "xp": Increment(award),   # added, not overwritten: a game's XP landing now isn't lost
         })
         return {"streak": streak, "best": best, "xp": xp,
                 "awarded": award, "already": False}
@@ -176,8 +178,7 @@ async def award_xp(user_id: str, amount: int = XP_PER_GAME) -> None:
         doc = await ref.get()
         if not doc.exists:
             return
-        xp = int((doc.to_dict() or {}).get("xp", 0) or 0)
-        await ref.update({"xp": xp + int(amount)})
+        await ref.update({"xp": Increment(int(amount))})   # atomic: concurrent awards all count
     except Exception:
         log.warning("xp award failed for %s", user_id, exc_info=True)
 

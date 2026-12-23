@@ -3469,7 +3469,8 @@ class TestOxfordEmailProof:
         return fake_db, sent, user, result
 
     def _code(self, sent):
-        return re.search(r"your code is (\d{6})", sent[-1]["subject"]).group(1)
+        assert not re.search(r"\d{6}", sent[-1]["subject"])          # never in the subject (or the logs)
+        return re.search(r">(\d{6})</p>", sent[-1]["body_html"]).group(1)
 
     def test_a_typed_oxford_email_gets_a_code_and_blocks_the_next_steps(self, monkeypatch):
         fake_db, sent, user, result = self._start(monkeypatch)
@@ -5290,3 +5291,55 @@ class TestReviewerMessages:
         assert "Email Jo · 1 sent" in html and "Hello there" in html
         assert "body: JSON.stringify({ decision, message: note || null })" in html
         assert "Anything typed and not yet sent" in html and "if (el && !el.value) el.value = value;" in html
+
+
+class TestOxfordEmailCodeLimits:
+    """A 6-digit code can't be ground down: wrong guesses and new codes are
+    capped per application per day, and parallel guesses are counted."""
+
+    def _setup(self, monkeypatch):
+        fake_db, sent, _ = _flow_db(monkeypatch, users={"u1": {
+            "username": "jo", "email": "someone@gmail.com", "membership": mb.M_PUBLIC, "cv_blob_path": "cvs/u1.pdf"}})
+        user = User(id="u1", username="jo")
+        asyncio.run(ap.start_application(ap.StartApplication(confirms_one_track=True,
+            programme=mb.M_QUANT_BOOTCAMP, oxford_email="jo@merton.ox.ac.uk", confirms_oxford_student=True), user))
+        return fake_db, sent, user
+
+    def test_parallel_guesses_are_all_counted(self, monkeypatch):
+        fake_db, sent, user = self._setup(monkeypatch)
+
+        async def burst():
+            return await asyncio.gather(*[ap.verify_email(ap.EmailCode(code=f"{i:06d}"), user) for i in range(40)],
+                                        return_exceptions=True)
+        results = asyncio.run(burst())
+        refused = [r for r in results if isinstance(r, HTTPException)]
+        assert len(refused) >= 39
+        assert fake_db.collections["applications"]["u1"]["oxford_email_check"]["tries"] == ap.EMAIL_CODE_MAX_TRIES
+
+    def test_new_codes_and_wrong_guesses_are_capped_per_day(self, monkeypatch):
+        fake_db, sent, user = self._setup(monkeypatch)
+        app_doc = fake_db.collections["applications"]["u1"]
+        app_doc["email_code_log"]["sends"] = [ap._now()] * ap.EMAIL_CODE_SENDS_PER_DAY
+        app_doc["oxford_email_check"]["sent_at"] = ap._now() - dt.timedelta(minutes=5)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(ap.resend_email_code(user))
+        assert exc.value.status_code == 429
+        app_doc["email_code_log"]["wrong"] = [ap._now()] * ap.EMAIL_CODE_WRONG_PER_DAY
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(ap.verify_email(ap.EmailCode(code="000000"), user))
+        assert exc.value.status_code == 429
+
+
+
+class TestUnprovenOxfordEmail:
+    def test_an_unconfirmed_address_doesnt_lock_out_its_owner_or_get_mail(self, monkeypatch):
+        from tests.fakefs import FakeFirestore
+        from app import auth, db as db_module
+        db = FakeFirestore()
+        db.put("applications/squatter", {"oxford_email": "victim@merton.ox.ac.uk", "oxford_email_verified": False,
+                                          "email": "squatter@gmail.com"})
+        db.put("applications/legacy", {"oxford_email": "old@keble.ox.ac.uk"})          # from before codes
+        monkeypatch.setattr(db_module, "db", db)
+        assert asyncio.run(auth.application_using_email("victim@merton.ox.ac.uk")) is None
+        assert asyncio.run(auth.application_using_email("old@keble.ox.ac.uk")) == "legacy"
+        assert ap._all_applicant_addresses(db.peek("applications/squatter")) == ["squatter@gmail.com"]

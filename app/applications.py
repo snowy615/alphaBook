@@ -774,12 +774,23 @@ async def _user_data(user_id: str) -> Dict[str, Any]:
     return (doc.to_dict() or {}) if doc.exists else {}
 
 
+_fast_track_seen: Tuple[float, int] = (0.0, 0)
+FAST_TRACK_COUNT_SECONDS = 60.0
+
+
 async def _fast_track_count() -> int:
     """How many places are held — by an outreach sign-up or an application
     (see outreach.fast_track_holders). A soft ~50-place cap: counted by scan
     at claim time, not meant to defend against a burst of simultaneous
-    submissions down to the person."""
-    return len(await outreach.fast_track_holders())
+    submissions down to the person. This figure is only shown on the apply
+    page (polled every few seconds), so it's kept a minute rather than
+    rescanning every application and sign-up on each poll."""
+    global _fast_track_seen
+    if time.monotonic() - _fast_track_seen[0] < FAST_TRACK_COUNT_SECONDS:
+        return _fast_track_seen[1]
+    count = len(await outreach.fast_track_holders())
+    _fast_track_seen = (time.monotonic(), count)
+    return count
 
 
 # ── The assessment state machine ─────────────────────────────────────────────
@@ -868,7 +879,10 @@ def _all_applicant_addresses(application: dict) -> List[str]:
     application and the account's sign-in email, each once (Oxford first).
     One address when they signed up with their Oxford email."""
     out: List[str] = []
-    for addr in (application.get("oxford_email"), application.get("email")):
+    # An Oxford email that was never confirmed may not be theirs: nothing
+    # (above all, no sign-in link) goes to it.
+    oxford = None if application.get("oxford_email_verified") is False else application.get("oxford_email")
+    for addr in (oxford, application.get("email")):
         addr = (addr or "").strip()
         if addr and addr.lower() not in (a.lower() for a in out):
             out.append(addr)
@@ -1286,6 +1300,12 @@ async def _require_mail_domain(address: str) -> None:
 
 @router.post("/start")
 async def start_application(req: StartApplication, user: User = Depends(current_user)):
+    """Open an application (one request at a time per person: see _code_lock)."""
+    async with _code_lock(str(user.id)):
+        return await _start_application(req, user)
+
+
+async def _start_application(req: StartApplication, user: User):
     """
     Open an application to a Bootcamp or Analyst programme.
 
@@ -1419,6 +1439,29 @@ EMAIL_CODE_RESEND_GAP = dt.timedelta(seconds=60)
 # first code lands the person has often asked for another. Every code sent
 # in the last 30 minutes stays valid, not just the latest.
 EMAIL_CODE_KEEP = 5
+# Across every address and resend, per application per day: a 6-digit code
+# can't be ground down by asking for new ones (or switching addresses) and
+# guessing again.
+EMAIL_CODE_SENDS_PER_DAY = 10
+EMAIL_CODE_WRONG_PER_DAY = 20
+_DAY = dt.timedelta(days=1)
+
+# One application's code is checked, sent or changed one request at a time:
+# otherwise a burst of parallel guesses all read "0 tries" before any of
+# them is counted. One process serves the site (Cloud Run max-instances 1),
+# so a lock in memory is enough.
+_code_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _code_lock(uid: str) -> asyncio.Lock:
+    if len(_code_locks) > 5000:
+        for k in [k for k, lock in _code_locks.items() if not lock.locked()]:
+            del _code_locks[k]
+    return _code_locks.setdefault(uid, asyncio.Lock())
+
+
+def _recent(times: Any) -> List[dt.datetime]:
+    return [t for t in (times or []) if _as_utc(t) and _now() - _as_utc(t) < _DAY]
 
 
 def _code_hash(uid: str, code: str) -> str:
@@ -1454,6 +1497,12 @@ async def _require_oxford_email_proof(application: dict, account: Dict[str, Any]
 
 
 async def _send_email_code(application: dict) -> None:
+    log_ = application.get("email_code_log") or {}
+    sends = _recent(log_.get("sends"))
+    if len(sends) >= EMAIL_CODE_SENDS_PER_DAY:
+        raise HTTPException(429, "That's a lot of codes today. Use one you've already been sent, "
+                                 "or try again tomorrow.")
+    application["email_code_log"] = {**log_, "sends": sends + [_now()]}
     code = f"{secrets.randbelow(10 ** 6):06d}"
     previous = application.get("oxford_email_check") or {}
     # Codes for a different address die with it; same address, they live on.
@@ -1469,7 +1518,7 @@ async def _send_email_code(application: dict) -> None:
     }
     await mailer.send_email(
         to=application["oxford_email"],
-        subject=f"Alpha Fund: your code is {code}",
+        subject="Alpha Fund: confirm your Oxford email",   # the code stays out of subjects and logs
         title="Confirm your Oxford email",
         body_html=(f"<p>Your code to confirm this email for your Alpha Fund application is:</p>"
                    f"<p style=\"font-size:28px;font-weight:700;letter-spacing:4px;\">{code}</p>"
@@ -1487,6 +1536,11 @@ def _require_proven_email(application: dict) -> None:
 @router.post("/verify-email")
 async def verify_email(req: EmailCode, user: User = Depends(current_user)):
     """Check the code sent to the application's Oxford email."""
+    async with _code_lock(str(user.id)):
+        return await _verify_email(req, user)
+
+
+async def _verify_email(req: EmailCode, user: User) -> Dict[str, Any]:
     uid = str(user.id)
     application = await _load(uid)
     if application is None:
@@ -1500,13 +1554,22 @@ async def verify_email(req: EmailCode, user: User = Depends(current_user)):
         raise HTTPException(400, "That code has expired. Send a new one.")
     if int(check.get("tries") or 0) >= EMAIL_CODE_MAX_TRIES:
         raise HTTPException(400, "Too many wrong codes. Send a new one.")
+    log_ = application.get("email_code_log") or {}
+    wrong = _recent(log_.get("wrong"))
+    if len(wrong) >= EMAIL_CODE_WRONG_PER_DAY:
+        raise HTTPException(429, "Too many wrong codes today. Try again tomorrow, or ask us to confirm it.")
     code = re.sub(r"\D", "", req.code or "")
     given = _code_hash(uid, code)
     if not any(hmac.compare_digest(given, h) for h in live):
         check["tries"] = int(check.get("tries") or 0) + 1
         application["oxford_email_check"] = check
+        application["email_code_log"] = {**log_, "wrong": wrong + [_now()]}
         await _save(uid, application)
         raise HTTPException(400, "That code isn't right. Check the email and try again.")
+    # Proven now; but if someone else proved this address first, it's theirs.
+    other = await application_using_email(application.get("oxford_email") or "", exclude_uid=uid)
+    if other:
+        raise HTTPException(409, already_linked_message(await account_hint(other)))
     application["oxford_email_verified"] = True
     application["oxford_email_verified_at"] = _now()
     application.pop("oxford_email_check", None)
@@ -1517,6 +1580,11 @@ async def verify_email(req: EmailCode, user: User = Depends(current_user)):
 @router.post("/resend-email-code")
 async def resend_email_code(user: User = Depends(current_user)):
     """Send a fresh code (at most one a minute)."""
+    async with _code_lock(str(user.id)):
+        return await _resend_email_code(user)
+
+
+async def _resend_email_code(user: User) -> Dict[str, Any]:
     uid = str(user.id)
     application = await _load(uid)
     if application is None or not _needs_email_code(application):

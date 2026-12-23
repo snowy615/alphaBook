@@ -29,6 +29,7 @@ from google.cloud.firestore import FieldFilter
 from app.auth import router as auth_router, current_bot_user, current_user
 from app.models import User, Order as DBOrder, Trade as DBTrade # explicit import
 from app.me import router as me_router
+from app import me as me_module
 from app.state import books, locks
 from app import admin
 from app import trade_tape
@@ -69,11 +70,11 @@ async def lifespan(application: FastAPI):
         log.info("🔄 Setting up admin user...")
         users_ref = db_module.db.collection("users")
 
-        q = users_ref.where(filter=FieldFilter("username", "==", "admin")).limit(1)
-        docs = await q.get()
-
-        if not docs:
-            admin_uid = "admin_user_id"
+        # Only ever the fixed admin account's own document: never "whoever is
+        # called admin", or anyone who took that username would be made admin.
+        admin_uid = "admin_user_id"
+        admin_doc = await users_ref.document(admin_uid).get()
+        if not admin_doc.exists:
             admin_user = User(
                 id=admin_uid,
                 username="admin",
@@ -86,9 +87,8 @@ async def lifespan(application: FastAPI):
             await users_ref.document(admin_uid).set(admin_user.model_dump(exclude={"id"}))
             log.info("✅ Admin user created: username='admin'")
         else:
-            d = docs[0]
-            if not d.get("is_admin"):
-                await d.reference.update({"is_admin": True})
+            if not (admin_doc.to_dict() or {}).get("is_admin"):
+                await users_ref.document(admin_uid).update({"is_admin": True})
             log.info("✅ Admin user verified: admin")
 
     except Exception as e:
@@ -319,6 +319,7 @@ async def _bot_fill_handler(symbol: str, fills: list) -> None:
                 db_module.db.collection("trades").document(trade_id),
                 trade.model_dump(exclude={"id"}),
             )
+            me_module.trades_changed()
 
             # Sync the user order's Firestore record. Sweeps take the whole
             # remaining quantity; bot prints may take only part of it.
@@ -333,7 +334,7 @@ async def _bot_fill_handler(symbol: str, fills: list) -> None:
                 if remaining <= 0:
                     order_update["status"] = "FILLED"
                 order_ref = db_module.db.collection("orders").document(maker_oid)
-                batch.update(order_ref, order_update)
+                batch.set(order_ref, order_update, merge=True)   # a missing record can't sink the trades
 
             # Update in-memory positions
             _apply_buy(positions[buyer_id][symbol], px, q)
@@ -868,12 +869,21 @@ async def cancel_order(
 
     return {"ok": True, "status": "CANCELED"}
 
+from app.algo_ratelimit import RateLimiter  # noqa: E402
+_order_limiter = RateLimiter(rate=5.0, burst=20.0)
+
+
 @app.post("/orders", response_model=Ack)
 async def submit_order(
         order_in: OrderIn,
         user: User = Depends(current_bot_user)
 ):
     log.debug("submit_order start. Sym=%s Side=%s Ux=%s", order_in.symbol, order_in.side, user.username)
+    # Every order is a few database writes, and a bot can loop: a steady 5 a
+    # second per person (bursts of 20) is far beyond clicking speed.
+    if not _order_limiter.allow(str(user.id)):
+        raise HTTPException(429, "Too many orders. Slow down a little.",
+                            headers={"Retry-After": str(max(1, int(_order_limiter.retry_after(str(user.id)) + 1)))})
     symbol = order_in.symbol.upper()
 
     # Only allow trading on defined custom games
@@ -962,6 +972,7 @@ async def submit_order(
         )
         trade_ref = db_module.db.collection("trades").document(trade_id)
         batch.set(trade_ref, trade.model_dump(exclude={"id"}))
+        me_module.trades_changed()
 
         # Keep the resting (maker) order's Firestore record in sync.
         # Bot orders live only in memory and have no DB record.
@@ -973,7 +984,9 @@ async def submit_order(
             }
             if tr["maker_remaining"] <= 0:
                 maker_update["status"] = "FILLED"
-            batch.update(db_module.db.collection("orders").document(maker_oid), maker_update)
+            # merge, not update: a maker order whose record is missing mustn't
+            # fail the whole batch and lose the trades with it.
+            batch.set(db_module.db.collection("orders").document(maker_oid), maker_update, merge=True)
 
         # Update positions
         # Ensure positions exist
@@ -995,18 +1008,19 @@ async def submit_order(
 
         total_filled += q
 
-    await batch.commit()
-    log.debug("Batch committed for %s", symbol)
-
-    # Update order status in database
+    # The taker's own order record goes in the same batch as its trades: all
+    # or nothing, so a crash can't leave trades saved against an order that
+    # still reads OPEN (and would be reloaded and filled again on restart).
     update_data = {
         "filled_qty": str(total_filled),
         "updated_at": dt.datetime.utcnow()
     }
     if total_filled >= Decimal(order_in.qty):
         update_data["status"] = "FILLED"
-    
-    await db_module.db.collection("orders").document(order_id).update(update_data)
+    batch.set(db_module.db.collection("orders").document(order_id), update_data, merge=True)
+
+    await batch.commit()
+    log.debug("Batch committed for %s", symbol)
 
     # Update mid hint for ref price
     try:

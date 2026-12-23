@@ -76,7 +76,7 @@ class LiveStore:
 
     def __init__(self, collection: str, *, missing: str = "Game not found",
                  refresh_seconds: float = 20.0, idle_seconds: float = 15 * 60,
-                 max_games: int = 1000, min_write_gap: float = 0.2, miss_seconds: float = 5.0):
+                 max_games: int = 1000, min_write_gap: float = 1.0, miss_seconds: float = 5.0):
         self.collection = collection
         self.missing = missing
         # A clean table is re-read after this long, so if two app revisions

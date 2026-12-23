@@ -664,12 +664,21 @@ async def delete_user(
     leftovers = [
         ("player_scores", user_id),
         ("crash_ledger_profiles", user_id),
+        ("interview_oa_sessions", user_id),     # their assessment answers
     ]
     for coll, doc_id in leftovers:
         try:
             await db_module.db.collection(coll).document(str(doc_id)).delete()
         except Exception as exc:
             log.warning("delete_user: could not remove %s/%s: %s", coll, doc_id, exc)
+    # Sign-in links made for them (each holds their email) and copies of
+    # their 5Os answers.
+    for coll, field in (("login_links", "uid"), ("fiveos_submissions", "user_id")):
+        try:
+            for d in await db_module.db.collection(coll).where(field, "==", user_id).get():
+                await d.reference.delete()
+        except Exception as exc:
+            log.warning("delete_user: could not clear %s for %s: %s", coll, user_id, exc)
 
     # Delete user
     await doc_ref.delete()
@@ -746,6 +755,8 @@ async def reset_all_users(
                 await d.reference.delete()
 
     await delete_all_in_collection("trades")
+    from app import me as me_module
+    me_module.trades_changed()
     await delete_all_in_collection("orders")
 
     # Clear in-memory order book, cached positions, and the trades tape
@@ -968,7 +979,7 @@ async def admin_delete_cv(
     blob_name = (doc.to_dict() or {}).get("cv_blob_path")
     if blob_name:
         try:
-            db_module.bucket.blob(blob_name).delete()
+            await asyncio.to_thread(db_module.bucket.blob(blob_name).delete)
         except Exception:
             pass
         await doc_ref.update({"cv_blob_path": None})
@@ -1024,7 +1035,7 @@ async def generate_cv_book(
         if blob_path:
             try:
                 blob = db_module.bucket.blob(blob_path)
-                cv_bytes = blob.download_as_bytes()
+                cv_bytes = await asyncio.to_thread(blob.download_as_bytes)
             except Exception:
                 pass  # CV missing from storage; skip it
         members.append({

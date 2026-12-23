@@ -56,6 +56,9 @@ def _apply(dst: dict, path: str, value: Any) -> None:
         cur.pop(last, None)
     elif _is_increment(value):
         cur[last] = (cur.get(last) or 0) + value._value
+    elif type(value).__name__ == "ArrayUnion":
+        have = list(cur.get(last) or [])
+        cur[last] = have + [v for v in value._values if v not in have]
     else:
         cur[last] = copy.deepcopy(value)
 

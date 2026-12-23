@@ -1,0 +1,11 @@
+rules_version = '2';
+
+// Deny-all: CVs and Bootcamp files are only ever streamed through the
+// server (or short-lived signed URLs it issues). Matches the deployed ruleset.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

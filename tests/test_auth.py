@@ -861,3 +861,16 @@ class TestSignInOnlyFromOurPages:
         res = asyncio.run(auth.auth_firebase(_req(origin="https://evil.example", path="/auth/firebase"),
                                              id_token="attacker-token", username=None))
         assert res.status_code == 403
+
+
+class TestThrottleUnderParallelGuesses:
+    def test_a_burst_of_guesses_is_all_counted(self, monkeypatch):
+        from tests.fakefs import FakeFirestore
+        monkeypatch.setattr(db_module, "db", FakeFirestore(latency=0.005))
+
+        async def burst():
+            return await asyncio.gather(*[auth.check_password("t", "u1", f"g{i}", "pw") for i in range(30)],
+                                        return_exceptions=True)
+        results = asyncio.run(burst())
+        assert sum(r is False for r in results) == 5                     # exactly the allowance
+        assert all(isinstance(r, HTTPException) for r in results if r is not False)

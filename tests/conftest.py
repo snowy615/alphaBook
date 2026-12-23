@@ -85,6 +85,12 @@ def _fresh_live_games():
     live.WRITE_BEHIND = False
     for store in live.STORES:
         store.clear()
+    # Short in-memory caches (app/me.py, app/applications.py, app/scores.py)
+    # mustn't carry from one test's database to the next.
+    from app import applications, me, scores
+    applications._fast_track_seen = (0.0, 0)
+    me._trades_cache.clear()
+    scores._last_trade_seen, scores._last_full_sync = None, 0.0
     yield
     for store in live.STORES:
         store.clear()

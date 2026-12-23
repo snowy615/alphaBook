@@ -407,7 +407,10 @@ async def join(req: JoinRequest, user: User = Depends(current_user)):
     entrants = list(data.get("entrants") or [])
     if uid not in entrants:
         entrants.append(uid)
-        await doc.reference.update({"entrants": entrants})
+        # ArrayUnion, not the whole list: people joining at the same moment
+        # (everyone does, when the code goes up) can't drop each other.
+        from google.cloud.firestore import ArrayUnion
+        await doc.reference.update({"entrants": ArrayUnion([uid])})
 
     await db_module.db.collection("users").document(uid).update(
         {"active_competition": doc.id})

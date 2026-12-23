@@ -497,6 +497,18 @@ async def rebuild_skills(write: bool = False) -> Dict[str, Any]:
 
 
 _last_market_sync = 0.0
+_last_full_sync = 0.0
+_last_trade_seen: Any = None
+# Re-reading every trade is the expensive part, so it only happens when a
+# trade has landed since last time (a one-document check), or every
+# MARKET_FULL_SYNC_SECONDS anyway so P&L follows prices.
+MARKET_FULL_SYNC_SECONDS = 600.0
+
+
+async def _newest_trade_marker() -> Any:
+    docs = await (db_module.db.collection("trades").order_by("created_at", direction="DESCENDING")
+                  .limit(1).select(["created_at"]).get())
+    return (docs[0].id, (docs[0].to_dict() or {}).get("created_at")) if docs else None
 _synced_market: Dict[str, Tuple[float, int]] = {}
 
 
@@ -509,7 +521,7 @@ async def sync_market_sim(min_interval: float = 60.0) -> None:
     whose figures actually moved, so a busy leaderboard doesn't hammer
     Firestore.
     """
-    global _last_market_sync
+    global _last_market_sync, _last_full_sync, _last_trade_seen
     now = time.monotonic()
     if now - _last_market_sync < min_interval:
         return
@@ -518,11 +530,16 @@ async def sync_market_sim(min_interval: float = 60.0) -> None:
     try:
         from app.admin import calculate_all_user_stats
 
+        newest = await _newest_trade_marker()
+        if newest == _last_trade_seen and now - _last_full_sync < MARKET_FULL_SYNC_SECONDS:
+            return                        # no new trades: nothing to recount yet
+        _last_trade_seen, _last_full_sync = newest, now
+
         pnls, trade_counts = await calculate_all_user_stats()
         if not pnls:
             return
 
-        user_docs = await db_module.db.collection("users").get()
+        user_docs = await db_module.db.collection("users").select(["username", "is_admin"]).get()
         names = {d.id: (d.to_dict() or {}).get("username", "") for d in user_docs}
         admins = {d.id for d in user_docs if (d.to_dict() or {}).get("is_admin")}
 
