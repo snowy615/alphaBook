@@ -392,25 +392,32 @@ class TestCache:
 
 
 class TestPollingLogin:
-    def test_the_poll_remembers_who_a_token_belongs_to(self, monkeypatch):
+    def test_a_sign_in_is_remembered_and_forgotten_on_demand(self, monkeypatch):
         import asyncio
         from app import auth
 
         calls = []
 
-        async def fake_current_user(request, creds):
-            calls.append(1)
-            return FakeUser("u9", "nine")
+        async def fake_lookup(token, scopes=()):
+            calls.append(token)
+            user = FakeUser("u9", "nine")
+            user.is_blacklisted = False
+            return user
 
         class Req:
             cookies = {auth.COOKIE_NAME: "tok-abc"}
 
-        monkeypatch.setattr(auth, "current_user", fake_current_user)
-        monkeypatch.setattr(auth, "_poll_users", {})
+        monkeypatch.setattr(auth, "get_user_from_token", fake_lookup)
+        auth.forget_users()
 
         async def go():
             for _ in range(5):
                 user = await auth.current_user_for_polling(Req(), None)
+            for _ in range(5):
+                await auth.current_user(Req(), None)              # actions share the same memory
             return user.id
 
         assert asyncio.run(go()) == "u9" and len(calls) == 1
+        auth.forget_users()                                        # an admin changed something
+        asyncio.run(go())
+        assert len(calls) == 2

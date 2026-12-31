@@ -1,6 +1,8 @@
 """Routes for placement, the learning path, and the level a page adapts to."""
 from __future__ import annotations
 
+import asyncio
+
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -41,8 +43,8 @@ async def _played_modes(user_id: str) -> set[str]:
 
 
 async def _state_for(user: User) -> Dict[str, Any]:
-    level, source = await learning.load_level(str(user.id))
-    played = await _played_modes(str(user.id))
+    (level, source), played = await asyncio.gather(
+        learning.load_level(str(user.id)), _played_modes(str(user.id)))
 
     progress = learning.build_progress(level or "beginner", played, scores.MODES)
     progress["placed"] = level is not None
@@ -119,8 +121,8 @@ async def learning_modes(user: Optional[User] = Depends(current_user)):
     Signed-out visitors get everything; a placed player gets their path first
     so the board opens on what they should do next rather than all nine.
     """
-    level, _ = await learning.load_level(str(user.id))
-    played = await _played_modes(str(user.id))
+    (level, _), played = await asyncio.gather(
+        learning.load_level(str(user.id)), _played_modes(str(user.id)))
     progress = learning.build_progress(level or "beginner", played, scores.MODES)
 
     on_path: List[str] = [s["mode"] for s in progress["steps"]]

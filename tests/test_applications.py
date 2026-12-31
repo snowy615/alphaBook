@@ -94,6 +94,9 @@ class _FakeCollection:
     async def get(self):
         return [_FakeDoc(data, id=doc_id) for doc_id, data in self._store.items()]
 
+    def select(self, _fields):
+        return self              # the fake returns whole documents either way
+
     def where(self, field, _op, value):
         """Equality only, which is all the app asks of it."""
         store = self._store
@@ -114,6 +117,11 @@ class _FakeDB:
     def collection(self, name):
         self.collections.setdefault(name, {})
         return _FakeCollection(self.collections[name])
+
+    async def get_all(self, refs):
+        for ref in refs:
+            data = ref._store.get(ref._key)
+            yield _FakeDoc(data, id=ref._key)
 
 
 def rubric(total: int, fast_tracked: bool = False) -> dict:

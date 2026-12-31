@@ -2,13 +2,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from firebase_admin import auth as fb_auth
 from app import db as db_module
+from app import ledger
 from app import live
 from app import gcal
 from app import mailer
 from app import membership as mb
 from app import scores
 from app.auth import current_user
-from app.models import User, Trade, CustomGame, MarketNews
+from app.models import User, CustomGame, MarketNews
 from fastapi.templating import Jinja2Templates
 from pathlib import Path
 from pydantic import BaseModel
@@ -16,8 +17,8 @@ import asyncio
 import datetime as dt
 import io
 import logging
+import time
 import uuid
-from decimal import Decimal
 from typing import Dict, Optional
 
 log = logging.getLogger("uvicorn.error")
@@ -58,119 +59,39 @@ def require_admin(user: User = Depends(current_user)):
     return user
 
 
-def _pnl_apply_buy(pos: dict, price: Decimal, qty: Decimal) -> None:
-    """Apply a buy fill to a {qty, total_cost, realized_pnl} position dict."""
-    if pos["qty"] >= 0:
-        # Opening/adding to long
-        pos["total_cost"] += price * qty
-        pos["qty"] += qty
-    else:
-        # Covering short
-        close_qty = min(qty, abs(pos["qty"]))
-        avg_short = abs(pos["total_cost"] / pos["qty"])
-        pos["realized_pnl"] += (avg_short - price) * close_qty
-
-        pos["qty"] += qty
-        remaining = qty - close_qty
-
-        if pos["qty"] > 0:
-            pos["total_cost"] = price * remaining
-        elif pos["qty"] == 0:
-            pos["total_cost"] = Decimal("0")
-        else:
-            # Partial cover: remove the covered portion from cost basis
-            pos["total_cost"] -= avg_short * close_qty
+_game_values: tuple = (0.0, {})
 
 
-def _pnl_apply_sell(pos: dict, price: Decimal, qty: Decimal) -> None:
-    """Apply a sell fill to a {qty, total_cost, realized_pnl} position dict."""
-    if pos["qty"] <= 0:
-        # Opening/adding to short
-        pos["total_cost"] += price * qty
-        pos["qty"] -= qty
-    else:
-        # Closing long
-        close_qty = min(qty, pos["qty"])
-        avg_long = pos["total_cost"] / pos["qty"]
-        pos["realized_pnl"] += (price - avg_long) * close_qty
-
-        pos["qty"] -= qty
-        remaining = qty - close_qty
-
-        if pos["qty"] < 0:
-            pos["total_cost"] = price * remaining
-        elif pos["qty"] == 0:
-            pos["total_cost"] = Decimal("0")
-        else:
-            # Partial close: remove the sold portion from cost basis
-            pos["total_cost"] -= avg_long * close_qty
+async def _game_expected_values() -> Dict[str, float]:
+    """Each custom game's settlement value, re-read at most twice a minute."""
+    global _game_values
+    if time.monotonic() - _game_values[0] < 30 and _game_values[1]:
+        return _game_values[1]
+    values = {}
+    for d in await db_module.db.collection("custom_games").get():
+        data = d.to_dict() or {}
+        if data.get("symbol"):
+            values[data["symbol"]] = float(data.get("expected_value") or 0.0)
+    _game_values = (time.monotonic(), values)
+    return values
 
 
 async def calculate_all_user_stats() -> tuple[Dict[str, float], Dict[str, int]]:
     """
-    Single pass over all trades (in chronological order) to compute every
-    user's P&L and trade count at once, instead of re-querying per user.
-    Custom games are marked to their expected value; stocks to the live ref price.
+    Every user's P&L and trade count, from the in-memory ledger (app/ledger.py):
+    the trades are read once per process and kept up to date as they happen,
+    not re-read for each caller. Custom games are marked to their expected
+    value; stocks to the live reference price.
     """
     from app.market_data import get_ref_price
 
-    # Expected values for custom games
-    g_docs = await db_module.db.collection("custom_games").get()
-    game_expected_values = {}
-    for d in g_docs:
-        data = d.to_dict()
-        sym = data.get("symbol")
-        if sym:
-            game_expected_values[sym] = float(data.get("expected_value") or 0.0)
+    await ledger.ensure_loaded()
+    game_values = await _game_expected_values()
 
-    t_docs = await db_module.db.collection("trades").get()
-    trades = [Trade(id=d.id, **d.to_dict()) for d in t_docs]
-    # Cost-basis accounting is order-dependent; make it deterministic
-    trades.sort(key=lambda t: t.created_at or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+    def price_of(symbol: str):
+        return game_values[symbol] if symbol in game_values else get_ref_price(symbol)
 
-    positions: Dict[str, Dict[str, dict]] = {}   # user_id -> symbol -> position
-    trade_counts: Dict[str, int] = {}
-
-    def _pos(uid: str, sym: str) -> dict:
-        return positions.setdefault(uid, {}).setdefault(sym, {
-            "qty": Decimal("0"),
-            "total_cost": Decimal("0"),
-            "realized_pnl": Decimal("0"),
-        })
-
-    for trade in trades:
-        price = Decimal(trade.price)
-        qty = Decimal(trade.qty)
-        _pnl_apply_buy(_pos(trade.buyer_id, trade.symbol), price, qty)
-        _pnl_apply_sell(_pos(trade.seller_id, trade.symbol), price, qty)
-        trade_counts[trade.buyer_id] = trade_counts.get(trade.buyer_id, 0) + 1
-        trade_counts[trade.seller_id] = trade_counts.get(trade.seller_id, 0) + 1
-
-    pnls: Dict[str, float] = {}
-    for uid, syms in positions.items():
-        total_pnl = Decimal("0")
-        for symbol, pos in syms.items():
-            qty = pos["qty"]
-            total_cost = pos["total_cost"]
-
-            if symbol in game_expected_values:
-                ref_price = Decimal(str(game_expected_values[symbol]))
-            else:
-                market_ref = get_ref_price(symbol)
-                ref_price = Decimal(str(market_ref)) if market_ref else Decimal("0")
-
-            unrealized = Decimal("0")
-            if qty != 0 and ref_price > 0:
-                avg_cost = total_cost / abs(qty)
-                if qty > 0:
-                    unrealized = (ref_price - avg_cost) * qty
-                else:
-                    unrealized = (avg_cost - ref_price) * abs(qty)
-
-            total_pnl += pos["realized_pnl"] + unrealized
-        pnls[uid] = float(total_pnl)
-
-    return pnls, trade_counts
+    return ledger.pnls(price_of), ledger.trade_counts()
 
 
 @router.get("/admin", response_class=HTMLResponse)
@@ -659,6 +580,8 @@ async def delete_user(
             await d.reference.delete()
             t_ids.add(d.id)
 
+    ledger.reset()          # their trades are gone: the in-memory totals are recounted
+
     # Ratings and XP live outside the user document, so deleting only the user
     # left them on the leaderboards as a ghost.
     leftovers = [
@@ -755,6 +678,7 @@ async def reset_all_users(
                 await d.reference.delete()
 
     await delete_all_in_collection("trades")
+    ledger.reset()
     from app import me as me_module
     me_module.trades_changed()
     await delete_all_in_collection("orders")

@@ -160,6 +160,10 @@ class FakeQuery:
         return FakeQuery(self._db, self._path, **args)
 
     def where(self, field_path=None, op_string=None, value=None, *, filter=None):
+        if filter is not None and hasattr(filter, "filters"):
+            # Or(filters=[...]): any one of them matching is enough.
+            alts = tuple((f.field_path, f.op_string, f.value) for f in filter.filters)
+            return self._copy(filters=self._filters + (("__or__", alts, None),))
         if filter is not None:
             field_path, op_string, value = filter.field_path, filter.op_string, filter.value
         return self._copy(filters=self._filters + ((field_path, op_string, value),))
@@ -180,6 +184,9 @@ class FakeQuery:
         n = len(self._path)
         rows = [(p, d) for p, d in self._db._docs.items() if len(p) == n + 1 and p[:n] == self._path]
         for field, op, value in self._filters:
+            if field == "__or__":
+                rows = [(p, d) for p, d in rows if any(_compare(_field(d, f), o, v) for f, o, v in op)]
+                continue
             rows = [(p, d) for p, d in rows if _compare(_field(d, field), op, value)]
         for field, desc in reversed(self._order):
             rows = [r for r in rows if _field(r[1], field) is not None]
@@ -190,11 +197,18 @@ class FakeQuery:
 
     async def get(self, **_):
         await self._db._rpc("query")
-        return [FakeSnapshot(FakeDocRef(self._db, p), d, self._fields) for p, d in self._match()]
+        rows = self._match()
+        self._db._burn(len(rows) * self._db.cpu_doc * (0.3 if self._fields else 1.0))
+        return [FakeSnapshot(FakeDocRef(self._db, p), d, self._fields) for p, d in rows]
 
     async def stream(self, **_):
-        for snap in await self.get():
-            yield snap
+        await self._db._rpc("query")
+        per_doc = self._db.cpu_doc * (0.3 if self._fields else 1.0)
+        for i, (p, d) in enumerate(self._match()):
+            self._db._burn(per_doc)
+            if i % 20 == 19:
+                await asyncio.sleep(0)          # the real stream yields between messages
+            yield FakeSnapshot(FakeDocRef(self._db, p), d, self._fields)
 
 
 def _compare(have: Any, op: str, want: Any) -> bool:
@@ -262,23 +276,31 @@ class FakeFirestore:
     """``latency`` seconds (plus up to ``jitter``) per round trip; ``ops``
     counts reads, queries and writes."""
 
-    def __init__(self, latency: float = 0.0, jitter: float = 0.0, seed: int = 0, cpu: float = 0.0):
+    def __init__(self, latency: float = 0.0, jitter: float = 0.0, seed: int = 0, cpu: float = 0.0,
+                 cpu_doc: float = 0.0):
         self._docs: Dict[Tuple[str, ...], dict] = {}
         self.latency = latency
         # CPU seconds each round trip burns, as the real client does decoding
         # (measured: ~1.3-3 ms per 6 KB game document on a laptop, ~2x that on
         # one Cloud Run vCPU). The load test sets it; unit tests leave it 0.
         self.cpu = cpu
+        # ... and CPU seconds for each document a query returns: a scan of a
+        # few thousand documents holds the event loop for a second or more
+        # on the real client, which is what stalls everyone else's requests.
+        self.cpu_doc = cpu_doc
         self.jitter = jitter
         self._rng = random.Random(seed)
         self.ops: Counter = Counter()
 
-    async def _rpc(self, kind: str) -> None:
-        self.ops[kind] += 1
-        if self.cpu:
-            end = time.perf_counter() + self.cpu
+    def _burn(self, seconds: float) -> None:
+        if seconds > 0:
+            end = time.perf_counter() + seconds
             while time.perf_counter() < end:
                 pass
+
+    async def _rpc(self, kind: str) -> None:
+        self.ops[kind] += 1
+        self._burn(self.cpu)
         wait = self.latency + (self._rng.random() * self.jitter if self.jitter else 0)
         if wait:
             await asyncio.sleep(wait)

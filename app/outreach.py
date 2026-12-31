@@ -21,6 +21,7 @@ pieces both sides share so neither has to import the other.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from typing import Any, Dict, List, Optional, Set
 from zoneinfo import ZoneInfo
@@ -244,8 +245,12 @@ async def fast_track_holders() -> Set[str]:
     with that ticket, or an application whose ticket says so. Either alone
     counts, so a place is never lost or double-counted while the two sides
     are catching up with each other. Anyone past the CV round doesn't count."""
-    applications = {d.id: d.to_dict() or {} for d in await db_module.db.collection(APPLICATIONS).get()}
-    holders = {s.get("user_id") for s in await confirmed_signups() if s.get("ticket") == EVENT_TICKET_FAST_TRACK}
+    # Only the two small fields this needs from each application, and the
+    # sign-ups at the same time: not every whole application, one after another.
+    app_docs, signups = await asyncio.gather(
+        db_module.db.collection(APPLICATIONS).select(["event_ticket", "status"]).get(), confirmed_signups())
+    applications = {d.id: d.to_dict() or {} for d in app_docs}
+    holders = {s.get("user_id") for s in signups if s.get("ticket") == EVENT_TICKET_FAST_TRACK}
     holders |= {uid for uid, a in applications.items() if a.get("event_ticket") == EVENT_TICKET_FAST_TRACK}
     holders.discard(None)
     return {uid for uid in holders if (applications.get(uid) or {}).get("status") not in PAST_CV_ROUND}

@@ -65,7 +65,7 @@ from typing import Annotated, Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from openpyxl import Workbook
 
@@ -2171,9 +2171,38 @@ async def _cached_collection(name: str) -> List[Tuple[str, dict]]:
     now = time.monotonic()
     if hit and now - hit[0] < _CACHE_SECONDS:
         return hit[1]
-    docs = [(d.id, d.to_dict() or {}) for d in await db_module.db.collection(name).get()]
+    query = db_module.db.collection(name)
+    if name in _CACHED_FIELDS:
+        query = query.select(_CACHED_FIELDS[name])     # only what the review page reads
+    docs = [(d.id, d.to_dict() or {}) for d in await query.get()]
     _collection_cache[key] = (now, docs)
     return docs
+
+
+# Whole user documents are big and there are hundreds: the review page only
+# needs these fields from each.
+_CACHED_FIELDS = {"users": ["full_name", "username", "email", "membership", "track", "is_admin", "cv_blob_path"]}
+
+
+async def live_applications() -> List[Tuple[str, Dict[str, Any]]]:
+    """Every application of the current cycle as (user id, application).
+
+    Past cycles' applications stay in the collection, marked archived, so
+    their owners can still see their outcome. Reading them all in full just
+    to skip them would get slower every year: first one small projected
+    query says which are live, then only those are fetched."""
+    coll = db_module.db.collection(COLLECTION)
+    flags = await coll.select([ARCHIVED]).get()
+    live_ids = [d.id for d in flags if not (d.to_dict() or {}).get(ARCHIVED)]
+    if not live_ids:
+        return []
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    async for snap in db_module.db.get_all([coll.document(i) for i in live_ids]):
+        if snap.exists and not is_archived(data := snap.to_dict() or {}):
+            out.append((snap.id, data))
+    order = {uid: i for i, uid in enumerate(live_ids)}
+    out.sort(key=lambda pair: order.get(pair[0], 0))
+    return out
 
 
 class _CachedDoc:
@@ -2230,8 +2259,7 @@ async def _ranked_rows(viewer_id: str, only: Optional[List[str]] = None,
         # a read each, rather than every application.
         applications = [(uid, a) for uid in only if (a := await _load(uid)) is not None and not is_archived(a)]
     else:
-        docs = await db_module.db.collection(COLLECTION).get()
-        applications = [(d.id, a) for d in docs if not is_archived(a := d.to_dict() or {})]
+        applications = await live_applications()
     # An assessment only closes itself when the candidate's own page checks
     # in after the clock runs out, so someone who walked away mid-sitting
     # would read "sitting now" here forever. Close those out on the way past
@@ -2399,7 +2427,7 @@ async def admin_applications(request: Request, reviewer: User = Depends(require_
         label = _until_label(_as_utc((d.to_dict() or {}).get("until")))
         if label:
             reopened[d.id] = {"label": label, "by": (d.to_dict() or {}).get("by") or ""}
-    return templates.TemplateResponse("applications_admin.html", {
+    context = {
         "request": request,
         "app_name": "AlphaBook",
         "rows": rows,
@@ -2425,7 +2453,12 @@ async def admin_applications(request: Request, reviewer: User = Depends(require_
         "fast_track_rows": fast_track_rows,
         "general_rows": general_rows,
         "fast_track_capacity": FAST_TRACK_CAPACITY,
-    })
+    }
+    # With a full round of applicants this page is hundreds of cards: seconds
+    # of template rendering. In a worker thread, so everyone else's requests
+    # (live games above all) keep being answered while it's built.
+    html_page = await asyncio.to_thread(templates.get_template("applications_admin.html").render, context)
+    return HTMLResponse(html_page)
 
 
 @router.get("/admin/interview-guide", include_in_schema=False)
@@ -2925,11 +2958,10 @@ async def availability_reminder(dry_run: bool = False, admin: User = Depends(req
     applicant who hasn't given availability. ``dry_run`` lists who would get
     it, sending nothing, for the confirmation before the real send."""
     due: List[Tuple[str, dict]] = []
-    for d in await db_module.db.collection(COLLECTION).get():
-        application = d.to_dict() or {}
+    for uid, application in await live_applications():
         if _needs_availability_reminder(application):
-            await _with_name(d.id, application)
-            due.append((d.id, application))
+            await _with_name(uid, application)
+            due.append((uid, application))
     due.sort(key=lambda x: (x[1].get("full_name") or x[1].get("username") or "").lower())
     people = [{"user_id": uid, "name": a.get("full_name") or a.get("username") or uid,
                "programme": a.get("programme") or ""} for uid, a in due]
@@ -3601,8 +3633,7 @@ async def close_unfinished(request: Request, dry_run: bool = False):
     if _now() < STARTED_APPLICATIONS_CLOSE and not dry_run:
         raise HTTPException(400, "Applications haven't closed yet")
     rejected, still_sitting, failed = [], [], []
-    for d in await db_module.db.collection(COLLECTION).get():
-        uid, application = d.id, d.to_dict() or {}
+    for uid, application in await live_applications():
         if application.get("status") == S_OA_ACTIVE:
             await _resolve_and_notify(uid, application)        # a sitting that has run out becomes submitted
             if application.get("status") == S_OA_ACTIVE:

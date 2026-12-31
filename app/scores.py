@@ -42,6 +42,7 @@ game), plus an append-only `score_events` document per result for history.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import time
@@ -62,7 +63,7 @@ BREADTH_BONUS_MAX = 6.0
 # How many recent results to keep inline for trend detection.
 RECENT_KEEP = 10
 # Leaderboard cache, seconds.
-CACHE_TTL = 20.0
+CACHE_TTL = 120.0   # every write that changes the board clears it (invalidate_cache)
 
 # ── Calibrated skill (see the module docstring) ─────────────────────────────
 SKILL_START = 1000.0
@@ -294,6 +295,21 @@ async def record_result(
         log.warning("record_result failed (mode=%s user=%s)", mode, user_id, exc_info=True)
 
 
+def _gauge_doc(mode: str, username: str, value: float, activity: int, now: dt.datetime) -> Dict[str, Any]:
+    return {
+        "username": username or "",
+        "modes": {mode: {
+            "games": int(activity),
+            "sum": float(value),
+            "best": float(value),
+            "last": float(value),
+            "recent": [],
+            "updated_at": now,
+        }},
+        "updated_at": now,
+    }
+
+
 async def set_gauge(mode: str, user_id: str, username: str, value: float, activity: int) -> None:
     """
     Set a continuously-measured mode's current figure (live trading P&L).
@@ -305,20 +321,8 @@ async def set_gauge(mode: str, user_id: str, username: str, value: float, activi
     if mode not in MODES or not user_id:
         return
     try:
-        now = dt.datetime.utcnow()
         ref = db_module.db.collection(PLAYERS_COLLECTION).document(str(user_id))
-        await ref.set({
-            "username": username or "",
-            "modes": {mode: {
-                "games": int(activity),
-                "sum": float(value),
-                "best": float(value),
-                "last": float(value),
-                "recent": [],
-                "updated_at": now,
-            }},
-            "updated_at": now,
-        }, merge=True)
+        await ref.set(_gauge_doc(mode, username, value, activity, dt.datetime.utcnow()), merge=True)
     except Exception:
         log.warning("set_gauge failed (mode=%s user=%s)", mode, user_id, exc_info=True)
 
@@ -498,17 +502,10 @@ async def rebuild_skills(write: bool = False) -> Dict[str, Any]:
 
 _last_market_sync = 0.0
 _last_full_sync = 0.0
-_last_trade_seen: Any = None
-# Re-reading every trade is the expensive part, so it only happens when a
-# trade has landed since last time (a one-document check), or every
-# MARKET_FULL_SYNC_SECONDS anyway so P&L follows prices.
+_last_ledger_version = -1
+_sync_task: Optional[asyncio.Task] = None
+# With no new trade, P&L only moves with prices: refreshed this often.
 MARKET_FULL_SYNC_SECONDS = 600.0
-
-
-async def _newest_trade_marker() -> Any:
-    docs = await (db_module.db.collection("trades").order_by("created_at", direction="DESCENDING")
-                  .limit(1).select(["created_at"]).get())
-    return (docs[0].id, (docs[0].to_dict() or {}).get("created_at")) if docs else None
 _synced_market: Dict[str, Tuple[float, int]] = {}
 
 
@@ -517,25 +514,27 @@ async def sync_market_sim(min_interval: float = 60.0) -> None:
     Refresh live-trading ratings from order-book P&L.
 
     Market Simulation has no "finished game" to hook, so its rating is a gauge
-    recomputed from every user's trades. Throttled, and only written for users
-    whose figures actually moved, so a busy leaderboard doesn't hammer
-    Firestore.
+    recomputed from every user's trades. The trades come from the in-memory
+    ledger (app/ledger.py), not a database scan; it runs at most once per
+    ``min_interval``, only when a trade has landed since last time (or every
+    MARKET_FULL_SYNC_SECONDS so P&L follows prices), and writes only the
+    players whose figures moved, in one batch.
     """
-    global _last_market_sync, _last_full_sync, _last_trade_seen
+    global _last_market_sync, _last_full_sync, _last_ledger_version
     now = time.monotonic()
     if now - _last_market_sync < min_interval:
         return
     _last_market_sync = now
 
     try:
+        from app import ledger
         from app.admin import calculate_all_user_stats
 
-        newest = await _newest_trade_marker()
-        if newest == _last_trade_seen and now - _last_full_sync < MARKET_FULL_SYNC_SECONDS:
-            return                        # no new trades: nothing to recount yet
-        _last_trade_seen, _last_full_sync = newest, now
-
         pnls, trade_counts = await calculate_all_user_stats()
+        version = ledger.version()
+        if version == _last_ledger_version and now - _last_full_sync < MARKET_FULL_SYNC_SECONDS:
+            return                        # no new trades: nothing to recount yet
+        _last_ledger_version, _last_full_sync = version, now
         if not pnls:
             return
 
@@ -543,6 +542,7 @@ async def sync_market_sim(min_interval: float = 60.0) -> None:
         names = {d.id: (d.to_dict() or {}).get("username", "") for d in user_docs}
         admins = {d.id for d in user_docs if (d.to_dict() or {}).get("is_admin")}
 
+        changed = []
         for uid, pnl in pnls.items():
             if uid in admins or uid not in names:
                 continue                      # bots and admins stay off the board
@@ -553,10 +553,33 @@ async def sync_market_sim(min_interval: float = 60.0) -> None:
             if prev and abs(prev[0] - pnl) < 0.01 and prev[1] == trades:
                 continue
             _synced_market[uid] = (pnl, trades)
-            await set_gauge("market_sim", uid, names[uid], pnl, trades)
-        invalidate_cache()
+            changed.append((uid, pnl, trades))
+        when = dt.datetime.utcnow()
+        for i in range(0, len(changed), 400):                 # one round trip per 400 players
+            batch = db_module.db.batch()
+            for uid, pnl, trades in changed[i:i + 400]:
+                batch.set(db_module.db.collection(PLAYERS_COLLECTION).document(str(uid)),
+                          _gauge_doc("market_sim", names[uid], pnl, trades, when), merge=True)
+            await batch.commit()
+        if changed:
+            invalidate_cache()
     except Exception:
         log.warning("market_sim score sync failed", exc_info=True)
+
+
+def sync_market_sim_soon() -> None:
+    """Bring live-trading ratings up to date in the background. Whoever is
+    looking at the leaderboard gets the board as it stands straight away; the
+    refreshed figures are there on their next poll."""
+    global _sync_task
+    if _sync_task is not None and not _sync_task.done():
+        return
+    if time.monotonic() - _last_market_sync < 60.0:
+        return
+    try:
+        _sync_task = asyncio.get_running_loop().create_task(sync_market_sim())
+    except RuntimeError:
+        pass
 
 
 def representative_value(mode: str, agg: Dict[str, Any]) -> Optional[float]:
@@ -744,7 +767,7 @@ def _trend(recent: List[float]) -> str:
 # Reads
 # ─────────────────────────────────────────────────────────────────────────────
 
-_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+_cache: Dict[str, Any] = {"at": 0.0, "data": None, "cleared_at": 0.0}
 
 
 async def _load_players() -> List[Dict[str, Any]]:
@@ -776,24 +799,53 @@ async def _load_players() -> List[Dict[str, Any]]:
 
 async def leaderboard(force: bool = False) -> Dict[str, Any]:
     """Full computed board, cached briefly (every viewer would otherwise rescan)."""
-    now = time.monotonic()
-    if not force and _cache["data"] is not None and now - _cache["at"] < CACHE_TTL:
+    def fresh():
+        return (not force and _cache["data"] is not None
+                and time.monotonic() - _cache["at"] < CACHE_TTL)
+
+    if fresh():
         return _cache["data"]
 
-    players = await _load_players()
-    data = compute_ratings(players)
-    data["modes"] = [
-        {"key": k, **{kk: vv for kk, vv in MODES[k].items()}} for k in MODE_KEYS
-    ]
-    data["min_games_full"] = MIN_GAMES_FULL
-    _cache["at"] = now
-    _cache["data"] = data
-    return data
+    # One rebuild at a time: when the board has just been cleared, everyone
+    # looking at it waits for the same rebuild, not one each. The ranking
+    # itself is pure number-crunching over every player, so it runs in a
+    # worker thread and live games keep being answered meanwhile.
+    async with _board_lock():
+        if fresh():
+            return _cache["data"]
+        started = time.monotonic()
+        players = await _load_players()
+        data = await asyncio.to_thread(compute_ratings, players)
+        data["modes"] = [
+            {"key": k, **{kk: vv for kk, vv in MODES[k].items()}} for k in MODE_KEYS
+        ]
+        data["min_games_full"] = MIN_GAMES_FULL
+        # Cleared while this was being built (a result landed)? Then it's
+        # served to those waiting but not kept as the fresh copy.
+        if _cache["cleared_at"] <= started:
+            _cache["at"] = time.monotonic()
+            _cache["data"] = data
+        return data
 
 
 def invalidate_cache() -> None:
     _cache["at"] = 0.0
     _cache["data"] = None
+    _cache["cleared_at"] = time.monotonic()
+
+
+_board_locks: Dict[int, asyncio.Lock] = {}
+
+
+def _board_lock() -> asyncio.Lock:
+    """One lock per event loop (the server has one; tests make many)."""
+    loop = asyncio.get_running_loop()
+    lock = _board_locks.get(id(loop))
+    if lock is None:
+        if len(_board_locks) > 50:
+            _board_locks.clear()
+        lock = _board_locks[id(loop)] = asyncio.Lock()
+    return lock
 
 
 async def scorecard(user_id: str) -> Dict[str, Any]:

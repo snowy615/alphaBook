@@ -90,7 +90,12 @@ def _fresh_live_games():
     from app import applications, me, scores
     applications._fast_track_seen = None
     me._trades_cache.clear()
-    scores._last_trade_seen, scores._last_full_sync = None, 0.0
+    scores._last_ledger_version, scores._last_full_sync, scores._last_market_sync = -1, 0.0, 0.0
+    scores._synced_market.clear()
+    from app import auth, ledger, main as app_main
+    ledger.reset()
+    auth.forget_users()
+    app_main.clear_short_caches()
     yield
     for store in live.STORES:
         store.clear()

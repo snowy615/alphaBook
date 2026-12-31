@@ -27,6 +27,7 @@ plenty for a society's event sizes.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import re
 import uuid
@@ -253,15 +254,16 @@ async def events_page(request: Request):
 
 @router.get("/list")
 async def list_events(user: Optional[User] = Depends(optional_user)):
-    can_manage = await _is_reviewer(user)
     viewer_id = str(user.id) if user else None
+    # All at once, not one after another: each is its own trip to the database.
+    can_manage, signup_docs, event_docs = await asyncio.gather(
+        _is_reviewer(user), db_module.db.collection(SIGNUPS).get(), db_module.db.collection(EVENTS).get())
 
     by_event: Dict[str, List[Dict[str, Any]]] = {}
-    for d in await db_module.db.collection(SIGNUPS).get():
+    for d in signup_docs:
         s = d.to_dict() or {}
         by_event.setdefault(s.get("event_id"), []).append(s)
 
-    event_docs = await db_module.db.collection(EVENTS).get()
     taken = 0
     if any((d.to_dict() or {}).get("kind") == "outreach" for d in event_docs):
         taken = len(await outreach.fast_track_holders())

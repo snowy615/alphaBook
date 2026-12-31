@@ -69,6 +69,9 @@ class _Coll:
         rows = self._store.get(self._name, {})
         return _Query([_Doc(self._store, self._name, k) for k, v in list(rows.items()) if v.get(field) == value])
 
+    def select(self, _fields):
+        return self              # whole documents either way
+
 
 class _DB:
     def __init__(self, store):
@@ -76,6 +79,10 @@ class _DB:
 
     def collection(self, name):
         return _Coll(self._store, name)
+
+    async def get_all(self, refs):
+        for ref in refs:
+            yield await ref.get()
 
 
 @pytest.fixture(autouse=True)

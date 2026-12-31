@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app import db as db_module
 from google.cloud import firestore
 from app.auth import check_password, current_user
+from app import ledger
 from app.models import User, Trade as DBTrade, Order as DBOrder
 
 # In-memory state helpers
@@ -69,70 +70,12 @@ async def me_summary(
     # Fetch all trades for this user
     uid = str(user.id)
     
-    trades = await _my_trades(uid)
-
-    # Build positions from trades
-    positions = {}
-
-    for trade in trades:
-        symbol = trade.symbol
-        price = Decimal(trade.price)
-        qty = Decimal(trade.qty)
-
-        if symbol not in positions:
-            positions[symbol] = {
-                "qty": Decimal("0"),
-                "total_cost": Decimal("0"),
-                "realized_pnl": Decimal("0"),
-            }
-
-        pos = positions[symbol]
-
-        # User is the buyer - going long
-        if trade.buyer_id == uid:
-            if pos["qty"] >= 0:
-                # Opening or adding to long
-                pos["total_cost"] += price * qty
-                pos["qty"] += qty
-            else:
-                # Covering short
-                close_qty = min(qty, abs(pos["qty"]))
-                avg_short = abs(pos["total_cost"] / pos["qty"])
-                pos["realized_pnl"] += (avg_short - price) * close_qty
-
-                pos["qty"] += qty
-                remaining = qty - close_qty
-
-                if pos["qty"] > 0:
-                    pos["total_cost"] = price * remaining
-                elif pos["qty"] == 0:
-                    pos["total_cost"] = Decimal("0")
-                else:
-                    # Partial cover: remove the covered portion from cost basis
-                    pos["total_cost"] -= avg_short * close_qty
-
-        # User is the seller - going short
-        if trade.seller_id == uid:
-            if pos["qty"] <= 0:
-                # Opening or adding to short
-                pos["total_cost"] += price * qty
-                pos["qty"] -= qty
-            else:
-                # Closing long
-                close_qty = min(qty, pos["qty"])
-                avg_long = pos["total_cost"] / pos["qty"]
-                pos["realized_pnl"] += (price - avg_long) * close_qty
-
-                pos["qty"] -= qty
-                remaining = qty - close_qty
-
-                if pos["qty"] < 0:
-                    pos["total_cost"] = price * remaining
-                elif pos["qty"] == 0:
-                    pos["total_cost"] = Decimal("0")
-                else:
-                    # Partial close: remove the sold portion from cost basis
-                    pos["total_cost"] -= avg_long * close_qty
+    # Positions come from the in-memory ledger (app/ledger.py): every trade is
+    # applied there as it happens, so this is polled without touching the
+    # database at all.
+    await ledger.ensure_loaded()
+    positions = {symbol: {"qty": qty, "total_cost": cost, "realized_pnl": realized}
+                 for symbol, (qty, cost, realized) in ledger.positions_of(uid).items()}
 
     # Calculate totals
     total_qty = Decimal("0")

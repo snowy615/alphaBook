@@ -258,6 +258,7 @@ class TestPublicStrategy:
             return User(id="me", username="me")
         monkeypatch.setattr(scores, "leaderboard", board)
         monkeypatch.setattr(scores, "sync_market_sim", sync)
+        monkeypatch.setattr(scores, "sync_market_sim_soon", lambda: None)
         monkeypatch.setattr(main, "_optional_user", viewer)
         out = run(main.api_leaderboard(None))
         mine, theirs = out["mode_boards"]["market_sim_py"]

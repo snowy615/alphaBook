@@ -3,7 +3,7 @@ from pathlib import Path
 import asyncio, uuid, json, time, logging
 from collections import defaultdict
 from decimal import Decimal
-from typing import Dict, Set, List
+from typing import Dict, Optional, Set, List
 import datetime as dt
 
 log = logging.getLogger("uvicorn.error")
@@ -30,6 +30,7 @@ from app.auth import router as auth_router, current_bot_user, current_user
 from app.models import User, Order as DBOrder, Trade as DBTrade # explicit import
 from app.me import router as me_router
 from app import me as me_module
+from app import ledger
 from app.state import books, locks
 from app import admin
 from app import trade_tape
@@ -141,6 +142,9 @@ async def lifespan(application: FastAPI):
     )
     log.info("✅ Market maker bot started")
 
+    # Read the trade history once, in the background, for P&L and the leaderboard.
+    ledger.start_loading()
+
     log.info("=" * 60)
     log.info("✅ AlphaBook Started Successfully!")
     log.info("=" * 60)
@@ -223,6 +227,34 @@ class _SecurityHeaders:
 
 
 app.add_middleware(_SecurityHeaders)
+
+
+class _AdminChangesClearCaches:
+    """Anything an admin changes (a suspension, a role, a market paused or
+    deleted) takes effect at once: after every admin write the short caches
+    that could be holding the old state are dropped. Plain ASGI."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope.get("method") in ("GET", "HEAD")
+                or not scope.get("path", "").startswith("/admin")):
+            return await self.inner(scope, receive, send)
+        try:
+            await self.inner(scope, receive, send)
+        finally:
+            clear_short_caches()
+
+
+def clear_short_caches() -> None:
+    from app import auth as auth_module
+    auth_module.forget_users()
+    forget_market()
+    admin._game_values = (0.0, {})
+
+
+app.add_middleware(_AdminChangesClearCaches)
 # Outermost, so an overloaded server turns polls away before doing any work.
 from app.overload import OverloadMiddleware, router as overload_router  # noqa: E402
 app.add_middleware(OverloadMiddleware)
@@ -295,8 +327,10 @@ async def _bot_fill_handler(symbol: str, fills: list) -> None:
     """
     if not fills:
         return
+    save_before, save_mark = _queue_save(symbol)
     try:
         batch = db_module.db.batch()
+        saved_trades = []
         for tr in fills:
             px: Decimal = tr["price"]
             q: Decimal  = tr["qty"]
@@ -319,7 +353,7 @@ async def _bot_fill_handler(symbol: str, fills: list) -> None:
                 db_module.db.collection("trades").document(trade_id),
                 trade.model_dump(exclude={"id"}),
             )
-            me_module.trades_changed()
+            saved_trades.append((trade_id, symbol, buyer_id, seller_id, px, q))
 
             # Sync the user order's Firestore record. Sweeps take the whole
             # remaining quantity; bot prints may take only part of it.
@@ -350,11 +384,18 @@ async def _bot_fill_handler(symbol: str, fills: list) -> None:
                 kind="sweep" if "taker_side" not in tr else "user",
             )
 
+        if save_before is not None:
+            await save_before
         await batch.commit()
+        me_module.trades_changed()
+        for t in saved_trades:
+            ledger.record(*t)
         log.info("[MM] Recorded %d sweep fill(s) for %s", len(fills), symbol)
     except Exception:
         import traceback
         log.error("[MM] fill_handler error for %s:\n%s", symbol, traceback.format_exc())
+    finally:
+        _save_done(symbol, save_mark)
 
 
 # ---- PnL helpers ----
@@ -430,12 +471,9 @@ async def leaderboard_page(request: Request):
 
 async def _optional_user(request: Request):
     """Current user if signed in, else None — the board is readable by anyone."""
-    from app.auth import COOKIE_NAME, get_user_from_token
-    token = request.cookies.get(COOKIE_NAME)
-    if not token:
-        return None
+    from app.auth import _user_from_request
     try:
-        return await get_user_from_token(token)
+        return await _user_from_request(request, None)     # remembered, like every sign-in
     except Exception:
         return None
 
@@ -446,7 +484,7 @@ async def api_leaderboard(request: Request, limit: int = 100):
     limit = max(1, min(int(limit), 500))   # never the whole player list in one go
     from app import scores
 
-    await scores.sync_market_sim()
+    scores.sync_market_sim_soon()      # in the background: never on this request
     data = await scores.leaderboard()
     me = await _optional_user(request)
     my_id = str(me.id) if me else None
@@ -497,16 +535,19 @@ async def api_my_rewards(user: User = Depends(current_user)):
     from app import rewards
     from app import scores
 
-    daily = await rewards.touch_daily(str(user.id))
+    uid = str(user.id)
 
-    card = await scores.scorecard(str(user.id))
-    played = 0
-    try:
-        docs = await db_module.db.collection(comp_mod.COLLECTION).get()
-        played = sum(1 for d in docs
-                     if str(user.id) in ((d.to_dict() or {}).get("entrants") or []))
-    except Exception:
-        pass
+    async def competitions_entered() -> int:
+        try:        # just the ones this player is in, and only their ids
+            query = db_module.db.collection(comp_mod.COLLECTION).where(
+                filter=FieldFilter("entrants", "array_contains", uid)).select(["status"])
+            return len(await query.get())
+        except Exception:
+            return 0
+
+    # Three separate trips to the database: taken together, not in turn.
+    daily, card, played = await asyncio.gather(
+        rewards.touch_daily(uid), scores.scorecard(uid), competitions_entered())
 
     data = await rewards.summary(str(user.id), scorecard=card, competitions=played)
     data["daily"] = daily
@@ -518,7 +559,7 @@ async def api_my_scorecard(user: User = Depends(current_user)):
     """This player's ratings across every mode, with written feedback."""
     from app import scores
 
-    await scores.sync_market_sim()
+    scores.sync_market_sim_soon()      # in the background: never on this request
     return await scores.scorecard(str(user.id))
 
 
@@ -863,48 +904,87 @@ async def cancel_order(
 
     When the related CustomGame is paused, cancellation is NOT allowed.
     """
-    # Find in database
-    # Find in database
-    orders_ref = db_module.db.collection("orders")
-    # Need to find the document with order_id field
-    q = orders_ref.where("order_id", "==", order_id).where("user_id", "==", str(user.id)).where("status", "==", "OPEN").limit(1)
-    docs = await q.get()
-
-    if not docs:
+    # The order's record is stored under its own id: one direct read.
+    ref = db_module.db.collection("orders").document(order_id)
+    doc = await ref.get()
+    db_order_data = doc.to_dict() if doc.exists else None
+    if (not db_order_data or db_order_data.get("user_id") != str(user.id)
+            or db_order_data.get("status") != "OPEN"):
         raise HTTPException(status_code=404, detail="Order not found")
-    
-    db_order_doc = docs[0]
-    db_order_data = db_order_doc.to_dict()
 
     symbol = db_order_data.get("symbol").upper()
 
-    # Check game paused
-    games_ref = db_module.db.collection("custom_games")
-    q_game = games_ref.where("symbol", "==", symbol).limit(1)
-    g_docs = await q_game.get()
-    
-    if g_docs:
-        g_data = g_docs[0].to_dict()
-        if g_data.get("is_paused"):
-            raise HTTPException(
-                status_code=403,
-                detail="Trading for this game is currently paused; orders cannot be cancelled."
-            )
+    market = await _market_for(symbol)
+    if market and market.get("is_paused"):
+        raise HTTPException(
+            status_code=403,
+            detail="Trading for this game is currently paused; orders cannot be cancelled."
+        )
 
-    # Cancel in memory book
-    book = books[symbol]
-    book.cancel(order_id, user_id=str(user.id))
-
-    # Update database
-    await db_order_doc.reference.update({
-        "status": "CANCELED",
-        "updated_at": dt.datetime.utcnow()
-    })
+    # Out of the book first, then the record, in turn with the market's other saves.
+    async with locks[symbol]:
+        books[symbol].cancel(order_id, user_id=str(user.id))
+        save_before, save_mark = _queue_save(symbol)
+    try:
+        if save_before is not None:
+            await save_before
+        await ref.set({"status": "CANCELED", "updated_at": dt.datetime.utcnow()}, merge=True)
+    finally:
+        _save_done(symbol, save_mark)
 
     return {"ok": True, "status": "CANCELED"}
 
 from app.algo_ratelimit import RateLimiter  # noqa: E402
 _order_limiter = RateLimiter(rate=5.0, burst=20.0)
+
+# A market's settings (active, visible, paused) are looked up on every order
+# and cancel. They change rarely, and only through the admin page, which
+# calls forget_market(): so they're kept a few seconds, not re-read each time.
+MARKET_CACHE_SECONDS = 15.0
+_market_cache: Dict[str, tuple] = {}
+
+
+async def _market_for(symbol: str) -> Optional[dict]:
+    hit = _market_cache.get(symbol)
+    if hit and time.monotonic() - hit[0] < MARKET_CACHE_SECONDS:
+        return hit[1]
+    docs = await db_module.db.collection("custom_games").where("symbol", "==", symbol).limit(1).get()
+    data = docs[0].to_dict() if docs else None
+    if len(_market_cache) > 500:
+        _market_cache.clear()
+    _market_cache[symbol] = (time.monotonic(), data)
+    return data
+
+
+# Saves for one market reach the database in the order the book matched
+# them. Each save waits for the one before it (queued under the book lock,
+# awaited outside it), so a later trade can never be overwritten by an
+# earlier one's order record landing late, and the book itself never waits
+# on the database.
+_save_tail: Dict[str, asyncio.Future] = {}
+
+
+def _queue_save(symbol: str):
+    """Take the next place in ``symbol``'s save queue. Returns (the save to
+    wait for, or None; this save's own marker to pass to _save_done)."""
+    prev = _save_tail.get(symbol)
+    mine = asyncio.get_running_loop().create_future()
+    _save_tail[symbol] = mine
+    return prev, mine
+
+
+def _save_done(symbol: str, mine: asyncio.Future) -> None:
+    if not mine.done():
+        mine.set_result(None)
+    if _save_tail.get(symbol) is mine:
+        del _save_tail[symbol]
+
+
+def forget_market(symbol: Optional[str] = None) -> None:
+    if symbol is None:
+        _market_cache.clear()
+    else:
+        _market_cache.pop(symbol, None)
 
 
 @app.post("/orders", response_model=Ack)
@@ -921,17 +1001,9 @@ async def submit_order(
     symbol = order_in.symbol.upper()
 
     # Only allow trading on defined custom games
-    games_ref = db_module.db.collection("custom_games")
-    q = games_ref.where("symbol", "==", symbol).limit(1)
-    log.debug("Checking custom games...")
-    docs = await q.get()
-    log.debug("Found %d games", len(docs))
-
-    if not docs:
-         raise HTTPException(status_code=404, detail="Symbol is not tradable.")
-    
-    cg_data = docs[0].to_dict()
-    # cg = CustomGame(id=docs[0].id, **cg_data) # Optional wrapper
+    cg_data = await _market_for(symbol)
+    if cg_data is None:
+        raise HTTPException(status_code=404, detail="Symbol is not tradable.")
 
     if not cg_data.get("is_active"):
         raise HTTPException(status_code=403, detail="This game is not active.")
@@ -945,7 +1017,6 @@ async def submit_order(
 
     order_id = str(uuid.uuid4())
 
-    # Create database record FIRST
     db_order = DBOrder(
         order_id=order_id,
         user_id=str(user.id),
@@ -957,10 +1028,9 @@ async def submit_order(
         status="OPEN",
         created_at=dt.datetime.utcnow()
     )
-    # Use order_id as Document ID for easy lookup? Or auto-id?
-    # Using auto-id is safer for collisions if uuid fails (unlikely), but using order_id as key is faster lookup.
-    # Let's use order_id as doc id.
-    await db_module.db.collection("orders").document(order_id).set(db_order.model_dump(exclude={"id"}))
+    # The order's record is saved once, after matching, in the same batch as
+    # its trades (below): one database round trip per order, not three, and
+    # all or nothing.
 
     # Create in-memory order
     order = BookOrder(
@@ -978,6 +1048,7 @@ async def submit_order(
     async with lock:
         fills = book.add(order)
         snap = book.snapshot(depth=TOP_DEPTH)
+        save_before, save_mark = _queue_save(symbol)
     log.debug("Lock released. Fills: %d", len(fills))
 
     # Record trades in database
@@ -986,7 +1057,8 @@ async def submit_order(
     # Batch write for trades?
     log.debug("Starting batch write for %d fills...", len(fills))
     batch = db_module.db.batch()
-    
+    saved_trades = []        # for the in-memory ledger, once the batch is in
+
     for tr in fills:
         px, q = tr["price"], tr["qty"]
         buyer_id, seller_id = str(tr["buyer_id"]), str(tr["seller_id"])
@@ -1006,7 +1078,7 @@ async def submit_order(
         )
         trade_ref = db_module.db.collection("trades").document(trade_id)
         batch.set(trade_ref, trade.model_dump(exclude={"id"}))
-        me_module.trades_changed()
+        saved_trades.append((trade_id, symbol, buyer_id, seller_id, px, q))
 
         # Keep the resting (maker) order's Firestore record in sync.
         # Bot orders live only in memory and have no DB record.
@@ -1045,16 +1117,30 @@ async def submit_order(
     # The taker's own order record goes in the same batch as its trades: all
     # or nothing, so a crash can't leave trades saved against an order that
     # still reads OPEN (and would be reloaded and filled again on restart).
-    update_data = {
-        "filled_qty": str(total_filled),
-        "updated_at": dt.datetime.utcnow()
-    }
+    order_doc = db_order.model_dump(exclude={"id"})
+    order_doc["filled_qty"] = str(total_filled)
+    order_doc["updated_at"] = dt.datetime.utcnow()
     if total_filled >= Decimal(order_in.qty):
-        update_data["status"] = "FILLED"
-    batch.set(db_module.db.collection("orders").document(order_id), update_data, merge=True)
+        order_doc["status"] = "FILLED"
+    batch.set(db_module.db.collection("orders").document(order_id), order_doc)
 
-    await batch.commit()
+    try:
+        if save_before is not None:
+            await save_before
+        await batch.commit()
+    except Exception:
+        # Not saved: whatever is still resting mustn't stay live in the book.
+        log.exception("Order %s for %s could not be saved", order_id, symbol)
+        async with lock:
+            book.cancel(order_id, user_id=str(user.id))
+        raise HTTPException(503, "That order couldn't be saved. Please try again.")
+    finally:
+        _save_done(symbol, save_mark)
     log.debug("Batch committed for %s", symbol)
+    if saved_trades:
+        me_module.trades_changed()
+        for t in saved_trades:
+            ledger.record(*t)
 
     # Update mid hint for ref price
     try:

@@ -170,6 +170,23 @@ def _make_redirect_with_cookie(request: Request, token: str, url: str = "/") -> 
     )
     return resp
 
+# Who a token belongs to is remembered for USER_CACHE_SECONDS, so a request
+# doesn't start by re-reading the account from the database (a round trip
+# before anything else happens, on every click and every poll). One process
+# serves the site and it makes every change to an account's standing
+# (suspended, made admin, merged, deleted): each of those calls
+# forget_users(), so the remembered copy is never behind on anything that
+# matters. Only an edit made straight in the database waits out the timer.
+USER_CACHE_SECONDS = 30
+_user_cache: Dict[tuple, tuple] = {}
+_poll_users = _user_cache            # older name, still used by tests
+
+
+def forget_users() -> None:
+    """Drop every remembered sign-in: the next request re-reads its account."""
+    _user_cache.clear()
+
+
 async def _user_from_request(request: Request, creds: Optional[HTTPAuthorizationCredentials],
                              scopes: tuple = ()) -> User:
     # 1) Cookie
@@ -180,6 +197,12 @@ async def _user_from_request(request: Request, creds: Optional[HTTPAuthorization
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
+    key = (token, scopes)
+    now = time.monotonic()
+    hit = _user_cache.get(key)
+    if hit and now - hit[0] < USER_CACHE_SECONDS:
+        return hit[1]
+
     user = await get_user_from_token(token, scopes)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
@@ -188,6 +211,9 @@ async def _user_from_request(request: Request, creds: Optional[HTTPAuthorization
     if user.is_blacklisted:
         raise HTTPException(status_code=403, detail="Account has been suspended")
 
+    if len(_user_cache) > 5000:
+        _user_cache.clear()
+    _user_cache[key] = (now, user)
     return user
 
 
@@ -207,32 +233,17 @@ async def current_bot_user(
     endpoints a trading bot calls."""
     return await _user_from_request(request, creds, (BOT_SCOPE,))
 
-# Pages that poll once a second (a game table) would otherwise read the
-# user's document on every poll. This dependency remembers who a token
-# belongs to for POLL_USER_SECONDS. Use it where that much delay in an
-# account change (made admin, suspended) is acceptable: polling endpoints,
-# and pages whose own access rules are already cached as long or longer
-# (the Bootcamp's are cached for a minute). Never for sign-in, account or
-# payment changes.
-POLL_USER_SECONDS = 30
-_poll_users: Dict[str, tuple] = {}
+
+POLL_USER_SECONDS = USER_CACHE_SECONDS
 
 
 async def current_user_for_polling(
     request: Request,
     creds: HTTPAuthorizationCredentials = Depends(http_bearer),
 ) -> User:
-    token = request.cookies.get(COOKIE_NAME) or (
-        creds.credentials if creds and creds.scheme.lower() == "bearer" else None)
-    now = time.monotonic()
-    hit = _poll_users.get(token) if token else None
-    if hit and now - hit[0] < POLL_USER_SECONDS:
-        return hit[1]
-    user = await current_user(request, creds)
-    if len(_poll_users) > 2000:
-        _poll_users.clear()
-    _poll_users[token] = (now, user)
-    return user
+    """The same as current_user (every sign-in is remembered briefly now);
+    kept as its own name for the endpoints that are polled."""
+    return await _user_from_request(request, creds)
 
 
 current_user_cached = current_user_for_polling

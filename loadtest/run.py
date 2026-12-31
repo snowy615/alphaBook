@@ -219,6 +219,36 @@ GAMES: Dict[str, Dict] = {
 }
 
 
+# ── Browsing and trading ─────────────────────────────────────────────────────
+# People who aren't at a game table: they watch the market lobby and the
+# leaderboard, check their own P&L and scorecard, and place orders on the
+# main market, the way the pages do it. Keyed "site ..." in the report; the
+# lobby and leaderboard polls count as polls for the pass mark.
+
+SITE_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA"]
+
+
+async def site_visitor(p: Player, stop: asyncio.Event):
+    await asyncio.sleep(random.uniform(0, 5))
+    live = "/api/market/live?symbols=" + ",".join(SITE_SYMBOLS)
+    n = 0
+    while not stop.is_set():
+        n += 1
+        await p.call("GET", live, "site lobby poll")
+        if n % 5 == 1:
+            await p.call("GET", "/api/leaderboard", "site leaderboard poll")
+        if n % 7 == 2:
+            await p.call("GET", "/api/me/scorecard", "site scorecard")
+        if n % 4 == 3:
+            await p.call("GET", "/me/summary", "site my pnl")
+        if n % 3 == 0:
+            sym = random.choice(SITE_SYMBOLS)
+            side = random.choice(["BUY", "SELL"])
+            px = round(100 + random.uniform(-0.5, 0.5), 2)
+            await p.call("POST", "/orders", "site order", {"symbol": sym, "side": side, "price": str(px), "qty": "1"})
+        await asyncio.sleep(2.0)
+
+
 # ── Running ──────────────────────────────────────────────────────────────────
 
 def pct(xs: List[float], q: float) -> float:
@@ -262,7 +292,8 @@ async def main_async(args) -> int:
     if not args.external:
         proc = subprocess.Popen([sys.executable, "-m", "loadtest.server", "--port", str(args.port),
                                  "--latency", str(args.latency), "--cpu", str(args.cpu),
-                                 "--users", str(args.players + 10)], cwd=str(ROOT))
+                                 "--users", str(args.players + args.visitors + 10),
+                                 "--trades", str(args.trades)], cwd=str(ROOT))
         await wait_up(base, proc)
     stats = Stats()
     stop = STOP
@@ -283,6 +314,9 @@ async def main_async(args) -> int:
         await asyncio.sleep(args.ramp * k / max(1, len(tables)))
         await coro
     runners = [asyncio.create_task(staggered(k, t)) for k, t in enumerate(tables)]
+    visitors = [Player(f"u{args.players + i}", base, stats) for i in range(args.visitors)]
+    people += visitors
+    runners += [asyncio.create_task(site_visitor(v, stop)) for v in visitors]
 
     async def report():
         last = 0
@@ -314,8 +348,8 @@ async def main_async(args) -> int:
 
     total = sum(len(v) for v in stats.lat.values())
     failed = sum(n for k, c in stats.status.items() for s, n in c.items() if s >= 500 or s == 429)
-    print(f"\n{args.players} players at {len(tables)} tables ({', '.join(games)}), {wall:.0f}s, "
-          f"DB latency {args.latency:.2f}s")
+    print(f"\n{args.players} players at {len(tables)} tables ({', '.join(games)}), "
+          f"{args.visitors} browsing and trading, {wall:.0f}s, DB latency {args.latency:.2f}s")
     print(f"{total} requests, {total / wall:.1f}/s, {failed} failed ({100 * failed / max(1, total):.2f}%)")
     if proc:
         print(f"server CPU {100 * cpu / wall:.0f}% of one core (about {200 * cpu / wall:.0f}% on Cloud Run's 1 vCPU)")
@@ -337,6 +371,8 @@ async def main_async(args) -> int:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--players", type=int, default=100)
+    ap.add_argument("--visitors", type=int, default=0, help="people browsing the lobby/leaderboard and trading")
+    ap.add_argument("--trades", type=int, default=0, help="past trades to seed (the live site has a few thousand)")
     ap.add_argument("--seconds", type=int, default=60)
     ap.add_argument("--games", default=",".join(GAMES))
     ap.add_argument("--latency", type=float, default=0.1, help="seconds per Firestore round trip")
