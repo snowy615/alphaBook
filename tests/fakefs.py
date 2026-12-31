@@ -4,7 +4,8 @@ Enough of the API for the app's game and account code: documents, sub-
 collections, where/order_by/limit/select queries, get_all, batches and
 Increment. Every read and write is counted (``ops``), and each round trip can
 be made to wait (``latency``) so a load test sees what the real database costs:
-the app runs in us-central1 and Firestore in eur3, about 0.1 s apart.
+0.1 s is what it was while the app ran in us-central1 and Firestore in eur3;
+from europe-west1 it is far less, so 0.1 s is a deliberately harsh test.
 
 Values are deep-copied in and out, as with the real client, so code that
 changes a dict it read doesn't change the stored document.

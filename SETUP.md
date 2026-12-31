@@ -122,7 +122,7 @@ AlphaBook uses **Google Cloud Run** for the backend and **Firebase Hosting** as 
 ```bash
 gcloud run deploy alphabook-api \
   --source . \
-  --region us-central1 \
+  --region europe-west1 \
   --allow-unauthenticated
 ```
 
@@ -149,7 +149,7 @@ Since `service-account.json` is gitignored, provide credentials to Cloud Run via
     ```bash
     gcloud run deploy alphabook-api \
       --source . \
-      --region us-central1 \
+      --region europe-west1 \
       --allow-unauthenticated \
       --env-vars-file=env_vars.yaml
     ```

@@ -1,7 +1,8 @@
 # AlphaBook
 
-FastAPI app on one Cloud Run instance (us-central1, 1 vCPU, max-instances 1)
-with Firestore in eur3. Push to main deploys (GitHub Actions: CI + "Deploy to
+FastAPI app on one Cloud Run instance (europe-west1, 1 vCPU, max-instances 1)
+beside Firestore in eur3 (moved from us-central1 in December 2026; a database
+round trip was about 0.1 s from there). Push to main deploys (GitHub Actions: CI + "Deploy to
 Cloud Run + Firebase").
 
 ## Building or changing a multiplayer game

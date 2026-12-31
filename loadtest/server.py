@@ -4,7 +4,8 @@
 
 The app is the production one (same routes, same single process and event
 loop as Cloud Run); only the database is swapped for tests/fakefs.py, with
-``--latency`` seconds per round trip (us-central1 to eur3 is about 0.1 s).
+``--latency`` seconds per round trip (0.1 s is the old us-central1 to eur3
+figure, kept as a harsh default now that the app runs in europe-west1).
 The market engines aren't started: games don't need them. Users u0..uN are
 created as members so any of them can sign in with a token.
 """

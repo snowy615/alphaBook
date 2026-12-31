@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PROJECT=alphabook-5ef4e
-REGION=us-central1
+REGION=europe-west1
 SERVICE=alphabook-api
 
 env_of() {

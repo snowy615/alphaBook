@@ -36,7 +36,7 @@ jobs:
           # into a wall of 429s in November 2026.
           gcloud run deploy alphabook-api \
             --source . \
-            --region us-central1 \
+            --region europe-west1 \
             --allow-unauthenticated \
             --max-instances 1 \
             --concurrency 800 \
